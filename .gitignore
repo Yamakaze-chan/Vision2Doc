@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Build
+build/
+dist/
+output_app/
+lib/
+
+# Runtime data
+input/
+output/
+received/
+
+# Generated/debug files
+result.json
+output_visualized.jpg
+*.log
+*.tmp
+
+# AI models
+models/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# IDE
+.vscode/
+.idea/
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Archives / backup
+*.zip
+*.7z
+*.rar

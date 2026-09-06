@@ -1,0 +1,30 @@
+{
+  "app_name": "Image to Word",
+  "tagline": "Chuyển ảnh tài liệu thành file Word",
+  "window": {
+    "width": 1180,
+    "height": 760,
+    "min_width": 980,
+    "min_height": 640
+  },
+  "paths": {
+    "output_dir": "output_app",
+    "received_dir": "received"
+  },
+  "branding": {
+    "icon": "assets/branding/app_icon.ico",
+    "logo": "assets/branding/logo.png",
+    "splash_image": "assets/branding/splash.gif"
+  },
+  "splash": {
+    "show": true,
+    "width": 760,
+    "height": 440,
+    "min_duration_ms": 700
+  },
+  "ui": {
+    "show_technical_log": false,
+    "notify_when_done": true,
+    "open_result_after_finish": false
+  }
+}

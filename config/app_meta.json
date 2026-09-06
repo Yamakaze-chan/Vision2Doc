@@ -1,0 +1,10 @@
+{
+  "name": "ImageToWord",
+  "window_title": "ImageToWord",
+  "version": "1.0.0",
+  "publisher": "",
+  "description": "Chuyển ảnh thành file Word nhanh chóng, giữ bố cục và nội dung gần với bản gốc.",
+  "icon": "assets/branding/app_icon.ico",
+  "app_id": "ImageToWord.Desktop",
+  "copyright": ""
+}
