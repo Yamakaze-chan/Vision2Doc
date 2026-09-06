@@ -1,91 +1,185 @@
 <div align="center">
 
-Vision2Doc
+# Vision2Doc
 
-Convert document images into editable Word files with OCR, image preprocessing, and layout reconstruction.
+**Convert document images into editable Word files while preserving as much useful structure as possible.**
 
-English · Tiếng Việt
+Vision2Doc combines image preprocessing, OCR, document layout analysis, table and formula handling, and DOCX reconstruction in a Windows desktop workflow.
+
+[English](README.md) | [Tiếng Việt](README.vi.md)
+
+<br>
+
+![Python](https://img.shields.io/badge/Python-3.x-3776AB)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078D4)
+![Input](https://img.shields.io/badge/Input-Images-555555)
+![Output](https://img.shields.io/badge/Output-DOCX-2B579A)
+![OCR](https://img.shields.io/badge/OCR-Local%20%7C%20AI-6F42C1)
+![Status](https://img.shields.io/badge/Status-Active%20Development-2EA44F)
 
 </div>
 
-English
+---
 
-Overview
+## About
 
-Vision2Doc is a desktop OCR application built to turn document images into editable Microsoft Word (.docx) files.
+Vision2Doc is a desktop OCR tool built for documents that start as images but still need to be edited afterwards.
 
-Rather than stopping at plain text extraction, the app also takes care of image cleanup, document structure analysis, and Word reconstruction. The goal is to make the final result easier to work with after conversion, especially for scanned pages, photographed documents, forms, and study materials.
+Instead of treating OCR as a simple image-to-text step, Vision2Doc runs the document through a broader pipeline: the image can be corrected and enhanced first, its layout is analyzed, text and structured regions are recognized, and the result is rebuilt into a Microsoft Word (`.docx`) file.
 
-Vision2Doc can run fully offline with local OCR, while still giving you the option to use an external AI OCR API when needed.
+The application supports a fully local OCR workflow and can also use an external AI OCR API when needed.
 
-Features
+## Capabilities
 
-Convert document images into editable Word files
+| Area | What Vision2Doc handles |
+| --- | --- |
+| Input | Single image, multiple images, or an image folder |
+| Mobile transfer | Send or capture images from a phone through a local QR-based receiver |
+| Preprocessing | Perspective correction, rotation, brightness, contrast, denoising, sharpening, illumination normalization, resizing |
+| OCR | Local OCR or optional AI OCR through an external API |
+| Layout | Analyze document regions before recognition |
+| Text | Line-level text recognition |
+| Tables | Detect and reconstruct table structure |
+| Formulas | Recognize mathematical expressions and rebuild equations in Word |
+| Output | Editable Microsoft Word (`.docx`) documents |
+| History | Reopen previous conversion results |
+| API profiles | Save reusable API configurations or import them from `cURL` |
 
-Work with a single image, multiple images, or a whole folder
+## Pipeline
 
-Send images from a phone to the desktop app through a local QR-based transfer
+```mermaid
+flowchart LR
+    A[Document image] --> B[Image preprocessing]
+    B --> C[Layout analysis]
 
-Run OCR locally without an external API
+    C --> D[Text recognition]
+    C --> E[Table processing]
+    C --> F[Formula recognition]
 
-Use an optional AI OCR API
+    D --> G[DOCX reconstruction]
+    E --> G
+    F --> G
 
-Import API settings directly from a cURL request
+    G --> H[Editable Word document]
+```
 
-Save and reuse multiple API profiles
+## Quick Start
 
-Preview image preprocessing before applying changes
+<details open>
+<summary><b>Install</b></summary>
 
-Correct perspective automatically or manually
+### 1. Clone the repository
 
-Fix rotated or skewed images
+```bash
+git clone https://github.com/Yamakaze-chan/Vision2Doc.git
+cd Vision2Doc
+```
 
-Adjust brightness and contrast
+### 2. Create a virtual environment
 
-Apply denoising, sharpening, illumination normalization, and resizing
+```bash
+python -m venv .venv
+```
 
-Analyze document layout before recognition
+Vision2Doc's dependency installer automatically uses `.venv\Scripts\python.exe` when that environment is available, so activating the environment manually is optional for this step.
 
-Recognize text line by line
+### 3. Install application dependencies
 
-Handle table structures
+```bat
+install_app_dependencies.bat
+```
 
-Recognize mathematical formulas
+### 4. Start the application
 
-Rebuild equations in Word
+```bat
+run_app.bat
+```
 
-Keep a history of previous conversions
+You can also launch the application directly with:
 
-Choose a custom output folder
+```bash
+python app.py
+```
 
-Workflow
+Some OCR and layout models may need to be prepared separately before the first run.
 
-Document Image
-      |
-      v
-Image Preprocessing
-      |
-      v
-Layout Analysis
-      |
-      +-- Text
-      +-- Tables
-      +-- Formulas
-      |
-      v
-OCR / Recognition
-      |
-      v
-DOCX Reconstruction
-      |
-      v
-Editable Word Document
+</details>
 
-Project Structure
+<details open>
+<summary><b>Basic usage</b></summary>
 
+1. Add one image, several images, or an image folder.
+2. Preview and preprocess the source when correction is needed.
+3. Choose the local OCR workflow or an AI API profile.
+4. Select the output directory.
+5. Start the conversion.
+6. Open the generated Word file from the result view or conversion history.
+
+</details>
+
+## Image Preprocessing
+
+<details>
+<summary><b>Available preprocessing tools</b></summary>
+
+Vision2Doc includes a preview-based preprocessing workflow for images that are difficult to recognize directly.
+
+Available operations include:
+
+- Automatic or manual perspective correction
+- Rotation correction
+- Brightness adjustment
+- Contrast adjustment
+- Illumination normalization
+- Denoising
+- Sharpening
+- Resizing
+
+Manual controls are useful when automatic correction does not match the document edges or orientation closely enough.
+
+</details>
+
+## AI OCR
+
+<details>
+<summary><b>Using an external OCR-capable AI API</b></summary>
+
+AI OCR is optional. Vision2Doc can continue to work with its local OCR pipeline without an external provider.
+
+When AI OCR is enabled, API settings can be entered manually or imported from a `cURL` request. Multiple profiles can be saved and reused later.
+
+On Windows, sensitive API information can be protected using Windows DPAPI.
+
+> Do not commit API keys, access tokens, or personal credentials to the repository.
+
+</details>
+
+## Mobile Transfer
+
+<details>
+<summary><b>Send images from a phone</b></summary>
+
+Vision2Doc includes a small local receiver that makes it possible to move document images from a phone into the desktop workflow.
+
+1. Open the phone transfer section in Vision2Doc.
+2. Scan the QR code shown by the application.
+3. Select an existing image or capture a new one on the phone.
+4. Send it over the local network.
+5. Continue preprocessing and conversion on the computer.
+
+The phone and computer normally need to be connected to the same local network.
+
+</details>
+
+## Project Structure
+
+<details>
+<summary><b>Repository layout</b></summary>
+
+```text
 Vision2Doc/
 |
-├── app_gui/                  Desktop interface
+├── app_gui/                  Desktop user interface
 ├── assets/                   Application assets
 ├── config/                   Application configuration
 ├── mobile_receiver/          Phone-to-PC image transfer
@@ -99,357 +193,30 @@ Vision2Doc/
 ├── main.py                   Main conversion pipeline
 ├── runtime_paths.py          Runtime and model path handling
 └── ImageToWord.spec          PyInstaller build configuration
+```
 
-Installation
+</details>
 
-Clone the repository:
+## OCR Notes
 
-git clone https://github.com/Yamakaze-chan/Vision2Doc.git
-cd Vision2Doc
+Recognition quality depends on the source image. Clear, high-resolution images with even lighting generally produce better results.
 
-Create a virtual environment:
+For difficult inputs, perspective correction and preprocessing can make a noticeable difference. Documents with complex layouts may still need small manual adjustments after being opened in Word.
 
-python -m venv .venv
+## Development
 
-Activate it on Windows:
+Vision2Doc is under active development. Current work is focused on improving OCR accuracy, preprocessing, document reconstruction, table handling, formula recognition, and the overall desktop workflow.
 
-.venv\Scripts\activate
+Issues and pull requests are welcome. For recognition or reconstruction problems, a reproducible sample image and the expected result are especially helpful.
 
-If the setup script is available, install the required dependencies with:
+## Author
 
-install_app_dependencies.bat
+Developed by [Yamakaze-chan](https://github.com/Yamakaze-chan).
 
-Some OCR or layout models may need to be prepared separately before the first run.
+---
 
-Running the Application
+<div align="center">
 
-Start the app with:
+Vision2Doc — image to editable document.
 
-python app.py
-
-or on Windows:
-
-run_app.bat
-
-Usage
-
-Add one or more document images, choose a folder, or receive images from your phone.
-
-Open preprocessing if the source image needs a bit of cleanup or correction.
-
-Choose between Offline OCR and AI API OCR.
-
-Select where you want the result to be saved.
-
-Start the conversion.
-
-Open the generated Word file from the result view or conversion history.
-
-Image Preprocessing
-
-Vision2Doc includes a preprocessing step for documents that are hard to recognize straight from the original image.
-
-You can use it to:
-
-Correct perspective
-
-Fix rotation
-
-Adjust brightness
-
-Adjust contrast
-
-Normalize uneven lighting
-
-Reduce noise
-
-Sharpen text and edges
-
-Resize the image
-
-Perspective correction can be handled automatically, or adjusted manually from the preview when the automatic result is not quite right.
-
-AI OCR
-
-Vision2Doc can also use an external AI API as an alternative OCR provider.
-
-API settings can be entered manually or imported from a cURL command. If you use more than one provider or model, you can save multiple profiles and switch between them later.
-
-On Windows, sensitive API information can be protected with Windows DPAPI.
-
-Do not commit API keys, tokens, or personal credentials to the repository.
-
-Mobile Image Transfer
-
-Vision2Doc includes a lightweight local receiver for moving document images from your phone to the desktop app.
-
-Open the phone transfer section in Vision2Doc.
-
-Scan the QR code shown on screen.
-
-Choose an existing image or take a new photo on your phone.
-
-Send it through the local network.
-
-Continue preprocessing and conversion on the computer.
-
-The phone and computer should normally be connected to the same local network.
-
-OCR Notes
-
-OCR quality still depends a lot on the source image.
-
-For better results:
-
-Use clear images with enough resolution
-
-Avoid motion blur when taking photos
-
-Keep the full document page visible
-
-Correct strong perspective distortion
-
-Try to use even lighting
-
-Use preprocessing when the image is tilted, too dark, too bright, or unevenly lit
-
-For more complex document layouts, the generated Word file may still need a few manual adjustments after conversion.
-
-Development Status
-
-Vision2Doc is still being improved.
-
-Current work mainly focuses on OCR accuracy, preprocessing, layout reconstruction, table handling, formula recognition, and the overall desktop workflow.
-
-Contributing
-
-Issues, suggestions, and pull requests are welcome.
-
-If you run into an OCR or reconstruction problem, a sample image together with the expected result will make the issue much easier to reproduce and improve.
-
-Author
-
-Developed by Yamakaze-chan.
-
-Tiếng Việt
-
-Giới thiệu
-
-Vision2Doc là ứng dụng OCR trên desktop dùng để chuyển ảnh tài liệu thành file Microsoft Word (.docx) có thể tiếp tục chỉnh sửa.
-
-Thay vì chỉ lấy phần chữ trong ảnh rồi dừng lại ở đó, Vision2Doc còn xử lý ảnh đầu vào, phân tích bố cục tài liệu và dựng lại nội dung sang Word. Mục tiêu là để file sau khi chuyển đổi dễ sử dụng và chỉnh sửa hơn, đặc biệt với ảnh chụp tài liệu, trang scan, biểu mẫu hoặc tài liệu học tập.
-
-Ứng dụng có thể chạy hoàn toàn bằng OCR offline, đồng thời vẫn hỗ trợ AI OCR API nếu bạn muốn dùng thêm một lựa chọn khác.
-
-Tính năng
-
-Chuyển ảnh tài liệu thành file Word có thể chỉnh sửa
-
-Làm việc với một ảnh, nhiều ảnh hoặc toàn bộ ảnh trong một thư mục
-
-Gửi ảnh từ điện thoại sang ứng dụng bằng QR trong mạng nội bộ
-
-Chạy OCR offline mà không cần API bên ngoài
-
-Hỗ trợ AI OCR API tùy chọn
-
-Import cấu hình API trực tiếp từ lệnh cURL
-
-Lưu và sử dụng lại nhiều cấu hình API
-
-Preview ảnh trước khi áp dụng preprocessing
-
-Hiệu chỉnh perspective tự động hoặc thủ công
-
-Sửa ảnh bị xoay hoặc nghiêng
-
-Điều chỉnh độ sáng và tương phản
-
-Khử nhiễu, làm nét, cân bằng ánh sáng và resize
-
-Phân tích bố cục trước khi nhận dạng
-
-Nhận dạng văn bản theo dòng
-
-Xử lý cấu trúc bảng
-
-Nhận dạng công thức toán
-
-Dựng lại phương trình trong Word
-
-Lưu lịch sử chuyển đổi
-
-Tùy chọn thư mục lưu kết quả
-
-Quy trình xử lý
-
-Ảnh tài liệu
-     |
-     v
-Chuẩn hóa ảnh
-     |
-     v
-Phân tích bố cục
-     |
-     +-- Văn bản
-     +-- Bảng
-     +-- Công thức
-     |
-     v
-OCR / Nhận dạng
-     |
-     v
-Dựng lại DOCX
-     |
-     v
-File Word có thể chỉnh sửa
-
-Cấu trúc dự án
-
-Vision2Doc/
-|
-├── app_gui/                  Giao diện desktop
-├── assets/                   Tài nguyên ứng dụng
-├── config/                   Cấu hình ứng dụng
-├── mobile_receiver/          Nhận ảnh từ điện thoại
-|
-├── src/
-│   ├── core/                 OCR, layout, bảng và công thức
-│   ├── preprocessing/        Chuẩn hóa và cải thiện ảnh
-│   └── reconstruction/       Dựng lại DOCX
-|
-├── app.py                    Entry point của ứng dụng
-├── main.py                   Pipeline chuyển đổi chính
-├── runtime_paths.py          Quản lý đường dẫn runtime và model
-└── ImageToWord.spec          Cấu hình build PyInstaller
-
-Cài đặt
-
-Clone repository:
-
-git clone https://github.com/Yamakaze-chan/Vision2Doc.git
-cd Vision2Doc
-
-Tạo virtual environment:
-
-python -m venv .venv
-
-Kích hoạt trên Windows:
-
-.venv\Scripts\activate
-
-Nếu repo có sẵn script cài đặt, chạy:
-
-install_app_dependencies.bat
-
-Một số model OCR hoặc layout có thể cần được chuẩn bị riêng trước lần chạy đầu tiên.
-
-Chạy ứng dụng
-
-Khởi động ứng dụng bằng:
-
-python app.py
-
-hoặc trên Windows:
-
-run_app.bat
-
-Cách sử dụng
-
-Thêm một hoặc nhiều ảnh tài liệu, chọn cả thư mục hoặc nhận ảnh từ điện thoại.
-
-Mở phần preprocessing nếu ảnh cần chỉnh lại trước khi OCR.
-
-Chọn OCR Offline hoặc AI API.
-
-Chọn nơi lưu kết quả.
-
-Bắt đầu chuyển đổi.
-
-Mở file Word vừa tạo từ khu vực kết quả hoặc lịch sử chuyển đổi.
-
-Chuẩn hóa ảnh
-
-Vision2Doc có bước preprocessing dành cho những ảnh tài liệu chưa đủ tốt để OCR trực tiếp.
-
-Bạn có thể dùng để:
-
-Hiệu chỉnh perspective
-
-Sửa góc xoay
-
-Điều chỉnh độ sáng
-
-Điều chỉnh độ tương phản
-
-Cân bằng ánh sáng
-
-Khử nhiễu
-
-Làm nét
-
-Resize ảnh
-
-Perspective có thể được xử lý tự động, hoặc chỉnh tay ngay trên preview nếu kết quả tự động chưa như mong muốn.
-
-AI OCR
-
-Vision2Doc cũng có thể dùng API AI bên ngoài như một lựa chọn OCR khác.
-
-Bạn có thể nhập cấu hình thủ công hoặc import từ lệnh cURL. Nếu sử dụng nhiều provider hoặc model khác nhau, các cấu hình có thể được lưu lại để chuyển đổi nhanh ở những lần sau.
-
-Trên Windows, thông tin API nhạy cảm có thể được bảo vệ bằng Windows DPAPI.
-
-Không commit API key, token hoặc thông tin đăng nhập cá nhân lên repository.
-
-Gửi ảnh từ điện thoại
-
-Vision2Doc có một local receiver nhỏ để gửi ảnh tài liệu từ điện thoại sang máy tính.
-
-Mở phần gửi ảnh từ điện thoại trong Vision2Doc.
-
-Quét mã QR được hiển thị.
-
-Chọn ảnh có sẵn hoặc chụp ảnh mới trên điện thoại.
-
-Gửi ảnh qua mạng nội bộ.
-
-Tiếp tục preprocessing và chuyển đổi trên máy tính.
-
-Điện thoại và máy tính thông thường cần kết nối cùng một mạng nội bộ.
-
-Lưu ý về OCR
-
-Chất lượng OCR vẫn phụ thuộc khá nhiều vào ảnh đầu vào.
-
-Để có kết quả tốt hơn:
-
-Dùng ảnh rõ và có độ phân giải đủ cao
-
-Hạn chế rung hoặc nhòe khi chụp
-
-Chụp đầy đủ trang tài liệu
-
-Hiệu chỉnh ảnh bị méo perspective
-
-Cố gắng giữ ánh sáng đồng đều
-
-Dùng preprocessing nếu ảnh bị nghiêng, quá tối, quá sáng hoặc ánh sáng không đều
-
-Với những tài liệu có bố cục phức tạp, file Word sau khi chuyển đổi vẫn có thể cần chỉnh lại một vài chỗ thủ công.
-
-Trạng thái phát triển
-
-Vision2Doc vẫn đang được tiếp tục hoàn thiện.
-
-Hiện tại dự án tập trung cải thiện độ chính xác OCR, preprocessing, dựng lại layout, xử lý bảng, nhận dạng công thức và trải nghiệm sử dụng trên desktop.
-
-Đóng góp
-
-Mọi issue, góp ý và pull request đều được hoan nghênh.
-
-Nếu gặp lỗi OCR hoặc dựng lại tài liệu, bạn có thể gửi kèm ảnh mẫu và kết quả mong muốn để việc kiểm tra và tái hiện lỗi dễ hơn.
-
-Tác giả
-
-Phát triển bởi Yamakaze-chan.
+</div>
