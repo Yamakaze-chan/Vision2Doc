@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 
 import cv2
+import numpy as np
 
 
 def _bbox_iou(a, b):
@@ -119,7 +120,10 @@ def _extract_boxes_from_prediction(output, offset_x=0, offset_y=0, source="unkno
             if coords is None:
                 continue
 
-            x1, y1, x2, y2 = [int(v) for v in coords]
+            try:
+                x1, y1, x2, y2 = [int(v) for v in coords]
+            except (TypeError, ValueError, OverflowError):
+                continue
             score = get("score")
             cls_id = get("cls_id")
 
@@ -189,6 +193,37 @@ def _build_tiles(image_shape, rows=2, cols=2, overlap=0.20):
     return tiles
 
 
+def _tile_refinement_reason(image, bbox, full_boxes):
+    """Optional performance mode; default remains all tiles for desktop recall."""
+    x1, y1, x2, y2 = bbox
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        return False, "empty_tile", {"uncovered_ink_ratio": 0.0}
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    # Local threshold is less sensitive to shaded paper.
+    side = min(gray.shape)
+    if side < 5:
+        return False, "tiny_tile", {"uncovered_ink_ratio": 0.0}
+    block = min(51, side if side % 2 else side-1)
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY_INV, block, 12)
+    covered = np.zeros_like(ink)
+    for b in full_boxes:
+        if not b.get("coordinate"):
+            continue
+        a,c,d,e = map(int,b["coordinate"])
+        left,top,right,bottom = max(0,a-x1),max(0,c-y1),min(crop.shape[1],d-x1),min(crop.shape[0],e-y1)
+        if right > left and bottom > top:
+            covered[top:bottom,left:right] = 255
+    total = int(np.count_nonzero(ink))
+    residual = int(np.count_nonzero((ink>0)&(covered==0)))
+    ratio = residual / max(1,total)
+    metrics = {"uncovered_ink_ratio": ratio, "ink_pixels": total, "uncovered_ink_pixels": residual}
+    if residual >= max(18, int(total*.075)):
+        return True, "uncovered_ink", metrics
+    return False, "full_pass_sufficient", metrics
+
+
 def predict_layout_multiscale(
     model,
     image,
@@ -198,6 +233,7 @@ def predict_layout_multiscale(
     cols=2,
     overlap=0.20,
     save_debug_tiles=True,
+    adaptive=False,
 ):
     """
     Full-page + tiled PP-DocLayout detection.
@@ -248,8 +284,15 @@ def predict_layout_multiscale(
         overlap=overlap,
     )
 
+    full_boxes = list(all_boxes)
     for tile_index, tile in enumerate(tiles, 1):
         x1, y1, x2, y2 = tile["bbox"]
+        source = f"tile_r{tile['row']}_c{tile['col']}"
+        if adaptive and include_full:
+            needed, reason, metrics = _tile_refinement_reason(image, tile["bbox"], full_boxes)
+            if not needed:
+                pass_report.append({"source":source,"bbox":tile["bbox"],"skipped":True,"reason":reason,**metrics})
+                continue
         crop = image[y1:y2, x1:x2]
 
         if crop.size == 0:
@@ -278,6 +321,14 @@ def predict_layout_multiscale(
             source=f"tile_r{tile['row']}_c{tile['col']}",
         )
 
+        # Record seam clipping. A partial tile prediction can still represent
+        # real missed text, so do not silently discard it.
+        for box in boxes:
+            a,b,c,d = box["coordinate"]
+            box["tile_bbox"] = list(tile["bbox"])
+            box["touches_internal_seam"] = bool(
+                (x1>0 and a<=x1+2) or (y1>0 and b<=y1+2)
+                or (x2<image.shape[1] and c>=x2-2) or (y2<image.shape[0] and d>=y2-2))
         all_boxes.extend(boxes)
         pass_report.append({
             "source": f"tile_r{tile['row']}_c{tile['col']}",
@@ -302,6 +353,7 @@ def predict_layout_multiscale(
             "height": image.shape[0],
         },
         "include_full": bool(include_full),
+        "adaptive": bool(adaptive),
         "rows": int(rows),
         "cols": int(cols),
         "overlap": float(overlap),

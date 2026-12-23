@@ -23,6 +23,7 @@ from src.reconstruction.layout_builder import (
     LayoutItem,
     InlineBlock,
 )
+from src.reconstruction.document_structure import get_line_geometry, paragraph_groups, plain_line
 from src.reconstruction.omml_math import (
     latex_to_omml,
     latex_to_linear_text,
@@ -48,7 +49,7 @@ class RebuildConfig:
     # =========================================================
     font_name: str = "Times New Roman"
     font_size_pt: float = 12.0
-    body_font_pt: float = 12.0
+    body_font_pt: float = 13.0
     paragraph_title_font_pt: float = 12.5
     doc_title_font_pt: float = 14.0
     figure_title_font_pt: float = 11.0
@@ -56,6 +57,9 @@ class RebuildConfig:
     footer_font_pt: float = 10.0
     number_font_pt: float = 11.0
     formula_text_font_pt: float = 12.0
+    adaptive_font: bool = True
+    adaptive_font_min_pt: float = 8.0
+    adaptive_font_max_pt: float = 18.0
 
     # =========================================================
     # ALIGNMENT & SPACING (CẢI TIẾN CHO ẢNH ĐIỆN THOẠI)
@@ -97,9 +101,12 @@ class RebuildConfig:
     formula_mode: str = "omml"  
     formula_fallback: str = "linear"
 
-    # V6: body = đúng một paragraph cho mỗi OCR line.
+    # V16: merge ordinary text rows into editable paragraphs when geometry
+    # supports it. Preserve strict line flow for ambiguous or specialized rows.
     # Không frame, không text box, không absolute-position object.
-    strict_line_flow: bool = True
+    strict_line_flow: bool = False
+    normalize_content_geometry: bool = True
+    preserve_header_top_gap: bool = True
 
     # =========================================================
     # TABLE
@@ -140,26 +147,25 @@ class AbsoluteDocxRebuilder:
 
         # Lưu trữ các mốc lề trái để tự động ép thẳng hàng (Snap grid)
         self._x_anchors: List[float] = []
+        self._reference_text_height_px = None
+        self.render_order: list[LayoutItem] = []
+        self._source_left = 0.
+        self._source_right = None
+        self._content_width_tw = None
+        self._line_geometry = {}
+        self._body_left_px = None
+        self._body_right_px = None
+        self.structure_report = []
 
-        # Log backend Equation một lần khi dựng Word. Nếu latex2mathml hoặc
-        # MML2OMML.XSL chưa có, project vẫn chạy bằng fallback parser nội bộ.
+        # Equation backend mặc định là parser OMML nội bộ: không cần cài
+        # Microsoft Word/Office và không cần MML2OMML.XSL trên máy chạy app.
         if self.cfg.formula_mode == "omml":
             status = formula_backend_status()
-            if status["preferred_backend_ready"]:
-                print(
-                    "[WORD FORMULA] LaTeX -> MathML -> OMML (Microsoft Word XSLT)"
-                )
-                print(f"[WORD FORMULA] XSLT: {status['mml2omml_xsl']}")
-            else:
-                missing = []
-                if not status["latex2mathml"]:
-                    missing.append("latex2mathml")
-                if not status["mml2omml_xsl"]:
-                    missing.append("MML2OMML.XSL")
-                print(
-                    "[WORD FORMULA] Native OMML fallback parser "
-                    f"(preferred backend missing: {', '.join(missing)})"
-                )
+            print(
+                "[WORD FORMULA] Native OMML backend: "
+                f"{status.get('active_backend', 'builtin')} "
+                "(Microsoft Word / MML2OMML.XSL not required)"
+            )
 
     def _get_snapped_x(self, x_px: float) -> float:
         """Thuật toán ép thẳng lề (Snap): Gom các X gần nhau về chung 1 trục."""
@@ -212,20 +218,40 @@ class AbsoluteDocxRebuilder:
         # Tránh trạng thái snap từ lần build trước ảnh hưởng lần build sau.
         self._x_anchors = []
 
+        items = list(layout.items)
+        self.render_order = []
+        self.structure_report = []
+        self._source_left, self._source_right = 0., float(self._img_w)
+        if self.cfg.normalize_content_geometry and items:
+            left=max(0.,min(i.bbox[0] for i in items))
+            right=min(float(self._img_w),max(i.bbox[2] for i in items))
+            # Do not stretch small isolated text blocks to page width.
+            if right-left>=self._img_w*.65:
+                self._source_left,self._source_right=left,right
+        self._line_geometry=get_line_geometry(image,items)
+        body_heights = [
+            g["glyph_height"] for i in items
+            if plain_line(i) and self._img_h*.28 <= i.bbox[1] <= self._img_h*.70
+            and (g:=self._line_geometry.get(id(i))) and g.get("glyph_height")
+        ]
+        self._reference_text_height_px = float(median(body_heights)) if len(body_heights)>=3 else None
         doc = Document()
-
         self._setup_page(doc)
         self._setup_default_font(doc)
         self._clear_default_paragraph(doc)
 
-        items = list(layout.items)
         consumed_ids: set[int] = set()
 
         if self.cfg.enable_header_two_column:
             header_items = self._collect_header_items(items)
             if header_items is not None:
                 left_items, right_items = header_items
+                if self.cfg.preserve_header_top_gap:
+                    top_y=min(i.bbox[1] for i in left_items+right_items)
+                    gap=top_y/self._img_h*self.cfg.page_height_mm*72/25.4-self.cfg.margin_top_mm*72/25.4
+                    self._add_vertical_gap(doc,min(24.,max(0.,gap)))
                 self._render_two_column_header(doc, image, left_items, right_items)
+                self.render_order.extend(left_items + right_items)
                 for item in left_items + right_items:
                     consumed_ids.add(id(item))
 
@@ -239,26 +265,37 @@ class AbsoluteDocxRebuilder:
                 left_footer, right_footer = footer_group
                 footer_ids = {id(item) for item in left_footer + right_footer}
 
-        footer_rendered = False
-
-        for item in items:
-            if id(item) in consumed_ids:
-                continue
-
-            if id(item) in footer_ids:
-                if not footer_rendered and footer_group is not None:
-                    self._render_two_column_footer(
-                        doc, image, footer_group[0], footer_group[1]
-                    )
-                    footer_rendered = True
-                continue
-
-            if item.kind == "line" and item.line is not None:
+        body_items=[i for i in items if id(i) not in consumed_ids and id(i) not in footer_ids]
+        broad=[self._geom(i) for i in body_items if plain_line(i)
+               and self._geom(i)[2]-self._geom(i)[0]>=.60*self._img_w]
+        self._body_left_px=float(median([b[0] for b in broad])) if len(broad)>=3 else None
+        self._body_right_px=float(median([b[2] for b in broad])) if len(broad)>=3 else None
+        groups = [[i] for i in body_items] if self.cfg.strict_line_flow else paragraph_groups(
+            body_items,self._line_geometry,self._img_w)
+        for group in groups:
+            item=group[0]
+            self.render_order.extend(group)
+            if len(group)>1:
+                self._render_body_paragraph(doc,image,group)
+                self.structure_report.append({"kind":"paragraph","line_count":len(group),
+                                              "bbox":[min(x.bbox[0] for x in group),group[0].bbox[1],
+                                                      max(x.bbox[2] for x in group),group[-1].bbox[3]]})
+            elif item.kind == "line" and item.line is not None:
                 self._render_line(doc, image, item)
+                self.structure_report.append({"kind":"line","bbox":item.bbox})
             elif item.kind == "table":
                 self._render_table(doc, image, item)
+                self.structure_report.append({"kind":"table","bbox":item.bbox})
             elif item.kind == "image":
                 self._render_image_block(doc, image, item)
+                self.structure_report.append({"kind":"image","bbox":item.bbox})
+        if footer_group is not None:
+            first_y=min(i.bbox[1] for i in footer_group[0]+footer_group[1])
+            last_y=max((i.bbox[3] for i in body_items),default=first_y)
+            self._add_vertical_gap(doc,min(24.,max(4.,self._dy_pt(first_y-last_y))))
+            self._render_two_column_footer(doc,image,*footer_group)
+            self.render_order.extend(footer_group[0]+footer_group[1])
+            self.structure_report.append({"kind":"footer","columns":[len(footer_group[0]),len(footer_group[1])]})
 
         doc.save(str(output_path))
         return output_path
@@ -274,24 +311,27 @@ class AbsoluteDocxRebuilder:
 
         content_w_tw = section.page_width.twips - section.left_margin.twips - section.right_margin.twips
         content_h_tw = section.page_height.twips - section.top_margin.twips - section.bottom_margin.twips
+        self._content_width_tw=content_w_tw
 
-        sx = content_w_tw / max(1, self._img_w)
+        sx = content_w_tw / max(1., (self._source_right or self._img_w)-self._source_left)
         sy = content_h_tw / max(1, self._img_h)
-
-        if self.cfg.fit_keep_aspect:
-            scale = min(sx, sy)
-            self._sx = scale
-            self._sy = scale
-            self._ox = max(0.0, (content_w_tw - self._img_w * scale) / 2.0)
-            self._oy = max(0.0, (content_h_tw - self._img_h * scale) / 2.0)
+        # Content mapping uses the known printable width once. The old
+        # image-to-content mapping applied page margins a second time.
+        if self.cfg.normalize_content_geometry:
+            self._sx,self._sy=sx,sy
+            self._ox=-self._source_left*sx
+            self._oy=0.
+        elif self.cfg.fit_keep_aspect:
+            scale=min(sx,sy)
+            self._sx=self._sy=scale
+            self._ox=max(0.,(content_w_tw-self._img_w*scale)/2.)
+            self._oy=max(0.,(content_h_tw-self._img_h*scale)/2.)
         else:
-            self._sx = sx
-            self._sy = sy
-            self._ox = 0.0
-            self._oy = 0.0
+            self._sx,self._sy=sx,sy
+            self._ox=self._oy=0.
 
     def _x_tw(self, x_px: float) -> int:
-        return int(round(self._ox + float(x_px) * self._sx))
+        return max(0,min(self._content_width_tw or 100000,int(round(self._ox+float(x_px)*self._sx))))
 
     def _dx_tw(self, px: float) -> int:
         return max(0, int(round(float(px) * self._sx)))
@@ -299,26 +339,57 @@ class AbsoluteDocxRebuilder:
     def _dy_tw(self, px: float) -> int:
         return max(0, int(round(float(px) * self._sy)))
 
+    def _dy_pt(self, px: float) -> float:
+        return self._dy_tw(px) / 20.0
+
     def _collect_header_items(self, items: list[LayoutItem]):
-        top_limit = self._img_h * self.cfg.header_region_ratio
+        """Collect only the spatially coherent two-column band at page top.
+
+        The old implementation consumed *every* line whose top happened to fall
+        inside ``header_region_ratio``.  On short first pages, the first body
+        heading can also fall inside that percentage and was therefore moved
+        into the header table.  V13 treats ``header_region_ratio`` only as a
+        search window, then finds the leading contiguous run independently in
+        each column.  No document words, numbering, or language are inspected.
+        """
+        # Search beyond the legacy 18% window, but only keep the leading band
+        # before a clear gap or a line spanning the column separator.
+        top_limit = self._img_h * max(self.cfg.header_region_ratio, .32)
         split_x = self._img_w * self.cfg.header_split_ratio
-
-        candidates = [i for i in items if i.kind == "line" and i.line and i.bbox[1] <= top_limit]
-        if len(candidates) < 2: return None
-
-        left_items, right_items = [], []
-        for item in candidates:
-            if (item.bbox[0] + item.bbox[2]) / 2.0 < split_x:
-                left_items.append(item)
-            else:
-                right_items.append(item)
-
-        if len(left_items) < self.cfg.header_min_items_each_side or len(right_items) < self.cfg.header_min_items_each_side:
+        candidates = sorted([i for i in items if i.kind == "line" and i.line and i.bbox[1] <= top_limit],
+                            key=lambda i:(i.bbox[1],i.bbox[0]))
+        if len(candidates) < 4:
             return None
+        heights = [max(1.,i.bbox[3]-i.bbox[1]) for i in candidates]
+        med = float(median(heights))
+        left, right = [], []
+        bottom = candidates[0].bbox[1]
+        for item in candidates:
+            if item.bbox[1]-bottom > max(1.65*med,.025*self._img_h) and left and right:
+                break
+            # A broad line extending well into both halves starts the body.
+            if item.bbox[0] < split_x-.12*self._img_w and item.bbox[2] > split_x+.12*self._img_w:
+                break
+            side = left if (item.bbox[0]+item.bbox[2])/2 < split_x else right
+            side.append(item)
+            bottom=max(bottom,item.bbox[3])
+        if len(left)<self.cfg.header_min_items_each_side or len(right)<self.cfg.header_min_items_each_side:
+            return None
+        if max(i.bbox[2] for i in left)>min(i.bbox[0] for i in right)+.025*self._img_w:
+            return None
+        if abs(min(i.bbox[1] for i in left)-min(i.bbox[1] for i in right))>max(2*med,.04*self._img_h):
+            return None
+        return left,right
 
-        left_items.sort(key=lambda i: (i.bbox[1], i.bbox[0]))
-        right_items.sort(key=lambda i: (i.bbox[1], i.bbox[0]))
-        return left_items, right_items
+    def _column_widths(self, left, right):
+        """Estimate the gutter, not a fixed 48/52 split; keep a useful minimum."""
+        left_edge=max(i.bbox[2] for i in left)
+        right_edge=min(i.bbox[0] for i in right)
+        gutter=(left_edge+right_edge)/2
+        total=self._content_width_tw or self._dx_tw(self._img_w)
+        ratio=max(.28,min(.65,self._x_tw(gutter)/max(1,total)))
+        left_tw=round(total*ratio)
+        return total,left_tw
 
     def _render_two_column_header(self, doc: Document, image: np.ndarray, left_items: list[LayoutItem], right_items: list[LayoutItem]) -> None:
         table = doc.add_table(rows=1, cols=2)
@@ -326,8 +397,10 @@ class AbsoluteDocxRebuilder:
         self._set_table_layout_fixed(table)
         self._set_table_borders(table, 0)
 
-        total_tw = self._dx_tw(self._img_w)
-        left_tw = int(total_tw * 0.48)
+        total_tw, left_tw = self._column_widths(left_items, right_items)
+        self._set_table_width(table, total_tw)
+        table.columns[0].width = Twips(left_tw)
+        table.columns[1].width = Twips(max(1, total_tw-left_tw))
         self._set_cell_width(table.cell(0, 0), left_tw)
         self._set_cell_width(table.cell(0, 1), max(1, total_tw - left_tw))
         self._set_cell_margins(table.cell(0, 0), 0.0)
@@ -335,12 +408,19 @@ class AbsoluteDocxRebuilder:
 
         for cell, side_items, align in ((table.cell(0, 0), left_items, WD_ALIGN_PARAGRAPH.CENTER), (table.cell(0, 1), right_items, WD_ALIGN_PARAGRAPH.CENTER)):
             cell.text = ""
+            previous_bottom=None
             for idx, item in enumerate(side_items):
                 p = cell.paragraphs[0] if idx == 0 else cell.add_paragraph()
                 self._reset_paragraph(p)
                 p.alignment = align
-                self._render_blocks_into_paragraph(p, image, item.line.blocks, line_x1=item.bbox[0], ignore_horizontal_position=True)
+                if previous_bottom is not None:
+                    p.paragraph_format.space_before=Pt(min(10.,max(0.,self._dy_pt(item.bbox[1]-previous_bottom)*.6)))
+                previous_bottom=item.bbox[3]
+                p.paragraph_format.line_spacing=1.0
+                self._render_blocks_into_paragraph(p, image, item.line.blocks, line_x1=item.bbox[0], ignore_horizontal_position=True,
+                                                   font_override=self._header_row_font(item))
 
+        self.structure_report.append({"kind":"header","columns":[len(left_items),len(right_items)]})
         after = doc.add_paragraph()
         self._reset_paragraph(after)
         after.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
@@ -367,10 +447,9 @@ class AbsoluteDocxRebuilder:
         Footer 2 cột chỉ được dùng khi vùng cuối trang thật sự giống
         "Nơi nhận | chữ ký / chức danh".
 
-        Fix quan trọng:
-        Ở đề thi, phần cuối Câu 5 nằm dưới ~82% chiều cao trang.
-        V4 hiểu nhầm các dòng này + "--Hết--" là footer 2 cột,
-        khiến Word đẩy nửa câu sang trái/phải.
+        Footer grouping must be semantic/spatial rather than based only on a
+        bottom-page percentage; ordinary body text can legitimately extend
+        deep into the page.
         """
 
         all_items = left_items + right_items
@@ -417,69 +496,53 @@ class AbsoluteDocxRebuilder:
 
         return has_receiver and has_signature
 
+    def _footer_has_two_column_geometry(self, left, right, all_items):
+        """A compact bottom band separated from body by whitespace.
+
+        Keywords alone cannot identify a footer; geometry must support the
+        split. Reject continuous two-column body text with no section break.
+        """
+        if not left or not right:
+            return False
+        group=left+right
+        min_y=min(i.bbox[1] for i in group)
+        max_y=max(i.bbox[3] for i in group)
+        if max_y-min_y>self._img_h*.32:
+            return False
+        if max(i.bbox[2] for i in left)>min(i.bbox[0] for i in right)+self._img_w*.025:
+            return False
+        line_heights=[i.bbox[3]-i.bbox[1] for i in group if i.kind=="line"]
+        med=float(median(line_heights)) if line_heights else self._img_h*.018
+        if abs(min(i.bbox[1] for i in left)-min(i.bbox[1] for i in right))>max(2*med,.045*self._img_h):
+            return False
+        ids={id(i) for i in group}
+        prior=[i for i in all_items if id(i) not in ids and i.bbox[1]<min_y]
+        if not prior:
+            return False
+        gap=min_y-max(i.bbox[3] for i in prior)
+        return gap>=max(.70*med,.009*self._img_h)
+
     def _collect_footer_items(self, items: list[LayoutItem]):
-        """
-        V5:
-        Không dùng tọa độ Y đơn thuần để quyết định footer 2 cột.
-
-        Body dài (đề thi, bài tập, hợp đồng...) hoàn toàn có thể đi xuống
-        80-90% chiều cao ảnh. Nếu chỉ xét Y, nội dung body sẽ bị đưa vào
-        borderless table và "nhảy loạn" trong Word.
-        """
-
-        bottom_limit = self._img_h * self.cfg.footer_region_ratio
-        split_x = self._img_w * self.cfg.footer_split_ratio
-
-        candidates = [
-            item
-            for item in items
-            if item.kind in {"line", "image"}
-            and item.bbox[1] >= bottom_limit
-        ]
-
-        if len(candidates) < 2:
-            return None
-
-        left_items = []
-        right_items = []
-
-        for item in candidates:
-            center_x = (
-                item.bbox[0] + item.bbox[2]
-            ) / 2.0
-
-            if center_x < split_x:
-                left_items.append(item)
-            else:
-                right_items.append(item)
-
-        if (
-            len(left_items) < self.cfg.footer_min_items_each_side
-            or len(right_items) < self.cfg.footer_min_items_each_side
-        ):
-            return None
-
-        left_items.sort(
-            key=lambda item: (
-                item.bbox[1],
-                item.bbox[0],
-            )
-        )
-        right_items.sort(
-            key=lambda item: (
-                item.bbox[1],
-                item.bbox[0],
-            )
-        )
-
-        # Chỉ thật sự dựng 2 cột khi có ngữ cảnh footer/chữ ký.
-        if not self._footer_has_signature_context(
-            left_items,
-            right_items,
-        ):
-            return None
-
-        return left_items, right_items
+        # Start from the lower half: photographed pages may have a large blank
+        # bottom margin, so the signature is not necessarily below 76%.
+        split_x=self._img_w*self.cfg.footer_split_ratio
+        bottom_limit=self._img_h*min(self.cfg.footer_region_ratio,.52)
+        possible=sorted([i for i in items if i.kind in {"line","image"} and i.bbox[1]>=bottom_limit],
+                        key=lambda i:(i.bbox[1],i.bbox[0]))
+        for start in sorted({i.bbox[1] for i in possible}):
+            band=[i for i in possible if i.bbox[1]>=start]
+            # Do not pull a footer containing a genuine table out of the flow.
+            if any(i.kind=="table" and i.bbox[3]>start for i in items):
+                continue
+            left=[i for i in band if (i.bbox[0]+i.bbox[2])/2<split_x]
+            right=[i for i in band if (i.bbox[0]+i.bbox[2])/2>=split_x]
+            if len(left)<self.cfg.footer_min_items_each_side:
+                continue
+            if len(right)<self.cfg.footer_min_items_each_side and not (right and any(i.kind=="image" for i in right)):
+                continue
+            if self._footer_has_two_column_geometry(left,right,items):
+                return left,right
+        return None
 
     def _render_two_column_footer(
         self,
@@ -493,8 +556,10 @@ class AbsoluteDocxRebuilder:
         self._set_table_layout_fixed(table)
         self._set_table_borders(table, 0)
 
-        total_tw = self._dx_tw(self._img_w)
-        left_tw = int(total_tw * 0.48)
+        total_tw, left_tw = self._column_widths(left_items, right_items)
+        self._set_table_width(table, total_tw)
+        table.columns[0].width = Twips(left_tw)
+        table.columns[1].width = Twips(max(1, total_tw-left_tw))
         self._set_cell_width(table.cell(0, 0), left_tw)
         self._set_cell_width(table.cell(0, 1), max(1, total_tw - left_tw))
         self._set_cell_margins(table.cell(0, 0), 0.0)
@@ -542,7 +607,9 @@ class AbsoluteDocxRebuilder:
                     item.line.blocks,
                     line_x1=item.bbox[0],
                     ignore_horizontal_position=True,
+                    font_override=self.cfg.footer_font_pt,
                 )
+                p.paragraph_format.line_spacing=1.0
             elif item.kind == "image":
                 self._append_crop_image(
                     p,
@@ -552,40 +619,70 @@ class AbsoluteDocxRebuilder:
                     max_width_tw=max_image_width_tw,
                 )
 
+    def _geom(self,item):
+        return self._line_geometry.get(id(item),{}).get("bbox",item.bbox)
+
+    def _header_row_font(self,item):
+        labels={b.label for b in item.line.blocks if b.kind=="text"}
+        if "doc_title" in labels:
+            return min(self.cfg.doc_title_font_pt,13.)
+        if "paragraph_title" in labels:
+            return min(self.cfg.paragraph_title_font_pt,12.)
+        return self.cfg.header_font_pt
+
+    def _add_vertical_gap(self,doc,points):
+        if points<=0:return
+        p=doc.add_paragraph()
+        self._reset_paragraph(p)
+        p.paragraph_format.line_spacing_rule=WD_LINE_SPACING.EXACTLY
+        p.paragraph_format.line_spacing=Pt(1)
+        p.paragraph_format.space_after=Pt(points)
+        p.add_run("\u00a0").font.size=Pt(1)
+
+    def _render_body_paragraph(self,doc,image,group):
+        p=doc.add_paragraph()
+        self._reset_paragraph(p)
+        p.alignment=WD_ALIGN_PARAGRAPH.JUSTIFY
+        geoms=[self._geom(i) for i in group]
+        local_left=float(median([b[0] for b in geoms[1:]]))
+        base_left=self._body_left_px if self._body_left_px is not None else local_left
+        base_right=self._body_right_px if self._body_right_px is not None else max(b[2] for b in geoms)
+        left_tw=self._x_tw(base_left)
+        right_tw=max(0,(self._content_width_tw or self._dx_tw(self._img_w))-self._x_tw(base_right))
+        p.paragraph_format.left_indent=Twips(left_tw)
+        p.paragraph_format.right_indent=Twips(right_tw)
+        first_indent=max(0.,min(.12*self._img_w,geoms[0][0]-local_left))
+        p.paragraph_format.first_line_indent=Twips(self._dx_tw(first_indent))
+        p.paragraph_format.space_before=Pt(min(10.,max(3.,self._dy_pt(group[0].gap_before_px)*.8)))
+        p.paragraph_format.line_spacing=self.cfg.paragraph_line_spacing_multiple
+        for idx,item in enumerate(group):
+            if idx:
+                r=p.add_run(" ")
+                r.font.size=Pt(self.cfg.body_font_pt)
+            self._render_blocks_into_paragraph(p,image,item.line.blocks,item.bbox[0],True,
+                                              font_override=self.cfg.body_font_pt)
+
     def _render_line(self, doc: Document, image: np.ndarray, item: LayoutItem) -> None:
         if not item.line or not item.line.blocks: return
-
-        p = doc.add_paragraph()
+        p=doc.add_paragraph()
         self._reset_paragraph(p)
+        bbox=self._geom(item)
+        raw_x1=min(block.bbox[0] for block in item.line.blocks)
+        # Text extent is measured from ink; formulas retain the original bbox.
+        snapped_x=bbox[0] if plain_line(item) else self._get_snapped_x(raw_x1)
+        p.paragraph_format.left_indent=Twips(self._x_tw(snapped_x))
+        p.paragraph_format.line_spacing_rule=WD_LINE_SPACING.MULTIPLE
+        p.paragraph_format.line_spacing=self.cfg.paragraph_line_spacing_multiple if self.cfg.use_smart_spacing else 1.
+        if item.gap_before_px>4:
+            p.paragraph_format.space_before=Pt(min(14.,max(0.,self._dy_pt(item.gap_before_px)*.7)))
+        has_text=all(b.kind=="text" for b in item.line.blocks)
+        # Never estimate body font from padded/merged OCR row height.
+        font=self.cfg.body_font_pt if plain_line(item) else None
+        if has_text and font is None and len({b.label for b in item.line.blocks})==1:
+            font=self._font_size_for_label(item.line.blocks[0].label)
+        self._render_blocks_into_paragraph(p,image,item.line.blocks,raw_x1,False,font_override=font)
 
-        # 1. ÉP THẲNG HÀNG (SNAP GRID)
-        raw_x1 = min(block.bbox[0] for block in item.line.blocks)
-        snapped_x1 = self._get_snapped_x(raw_x1)
-        p.paragraph_format.left_indent = Twips(self._x_tw(snapped_x1))
-
-        # 2. XỬ LÝ DÃN DÒNG & KHOẢNG CÁCH THÔNG MINH
-        if self.cfg.use_smart_spacing:
-            p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
-            p.paragraph_format.line_spacing = self.cfg.paragraph_line_spacing_multiple
-            
-            # Ước tính chiều cao trung bình của dòng
-            line_h = max(1.0, item.bbox[3] - item.bbox[1])
-            
-            # Nếu khoảng trống phía trước lớn hơn 60% chiều cao dòng -> coi là đoạn mới
-            if item.gap_before_px > line_h * 0.6:
-                p.paragraph_format.space_before = Pt(self.cfg.paragraph_space_before_pt)
-            else:
-                p.paragraph_format.space_before = Pt(0)
-        else:
-            # Code cũ (nếu muốn giữ nguyên theo pixel tuyệt đối)
-            gap_pt = self._dy_pt(item.gap_before_px) * 0.52
-            p.paragraph_format.space_before = Pt(min(36.0, max(0.0, gap_pt)))
-            p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
-            p.paragraph_format.line_spacing = Pt(13.0)
-
-        self._render_blocks_into_paragraph(p, image, item.line.blocks, line_x1=raw_x1, ignore_horizontal_position=False)
-
-    def _render_blocks_into_paragraph(self, p, image: np.ndarray, blocks: list[InlineBlock], line_x1: float, ignore_horizontal_position: bool) -> None:
+    def _render_blocks_into_paragraph(self, p, image: np.ndarray, blocks: list[InlineBlock], line_x1: float, ignore_horizontal_position: bool, font_override=None) -> None:
         previous_x2: float | None = None
 
         for index, block in enumerate(blocks):
@@ -609,6 +706,8 @@ class AbsoluteDocxRebuilder:
             else:
                 run = p.add_run(sanitize_text(block.text))
                 self._style_run(run, block.label)
+                if font_override is not None:
+                    run.font.size=Pt(font_override)
             previous_x2 = x2
 
     def _append_formula(self, paragraph, image: np.ndarray, block: InlineBlock) -> None:
@@ -618,18 +717,22 @@ class AbsoluteDocxRebuilder:
 
         if self.cfg.formula_mode == "omml":
             try:
-                omml = latex_to_omml(latex)
+                # Ép dùng backend nội bộ để file DOCX được tạo giống nhau trên
+                # máy có Word và máy không có Word.
+                omml = latex_to_omml(latex, prefer_office=False)
                 if omml is not None:
                     # m:oMath được append trực tiếp vào paragraph => inline math,
                     # không tạo frame/textbox và không tạo paragraph riêng.
                     paragraph._p.append(omml)
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[WORD FORMULA WARNING] OMML conversion failed: {exc}")
 
-        # Fallback compact, không in nguyên chuỗi LaTeX dài vì sẽ làm Word wrap
-        # sai dòng so với ảnh gốc.
-        linear = latex_to_linear_text(latex) or latex
+        # Fallback chỉ dùng text đã linearize. Tuyệt đối KHÔNG dùng ``or latex``
+        # vì đó là nguồn làm raw LaTeX như "\begin{array}" rò vào Word.
+        linear = latex_to_linear_text(latex)
+        if not linear:
+            return
         run = paragraph.add_run(f" {linear} ")
         self._style_run(run, "formula")
 
@@ -655,34 +758,12 @@ class AbsoluteDocxRebuilder:
         data = self._encode_png(crop, transparent_ink=transparent_ink)
         if data is None: return False
 
-        width_tw = self._dx_tw(
-            max(
-                1.0,
-                float(bbox[2]) - float(bbox[0]),
-            )
-        )
-        height_tw = self._dy_tw(
-            max(
-                1.0,
-                float(bbox[3]) - float(bbox[1]),
-            )
-        )
-
-        if (
-            max_width_tw is not None
-            and width_tw > max_width_tw
-        ):
-            ratio = (
-                float(max_width_tw)
-                / max(1.0, float(width_tw))
-            )
-
-            width_tw = int(
-                round(width_tw * ratio)
-            )
-            height_tw = int(
-                round(height_tw * ratio)
-            )
+        width_tw=self._dx_tw(bbox[2]-bbox[0])
+        height_tw=int(round(width_tw*(bbox[3]-bbox[1])/max(1.,bbox[2]-bbox[0])))
+        if max_width_tw is not None and width_tw>max_width_tw:
+            ratio=max_width_tw/max(1,width_tw)
+            width_tw=max_width_tw
+            height_tw=max(1,round(height_tw*ratio))
 
         run = paragraph.add_run()
         run.add_picture(
@@ -708,7 +789,7 @@ class AbsoluteDocxRebuilder:
         # Bảng cũng nên bắt thẳng hàng lề trái
         snapped_tx1 = self._get_snapped_x(tx1)
         self._set_table_indent(table, self._x_tw(snapped_tx1))
-        self._set_table_width(table, self._dx_tw(tx2 - tx1))
+        self._set_table_width(table, min(self._content_width_tw or self._dx_tw(tx2-tx1),self._dx_tw(tx2-tx1)))
 
         self._set_table_borders(table, 0 if "borderless" in str(structure.get("mode") or "").lower() else self.cfg.bordered_table_line_size_eighth_pt)
 
@@ -793,13 +874,24 @@ class AbsoluteDocxRebuilder:
         for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
             rPr.find(qn("w:rFonts")).set(qn(attr), self.cfg.font_name)
 
-    def _font_size_for_label(self, label: str) -> float:
-        sizes = {"doc_title": self.cfg.doc_title_font_pt, "paragraph_title": self.cfg.paragraph_title_font_pt, "figure_title": self.cfg.figure_title_font_pt}
-        return sizes.get(str(label).lower(), self.cfg.body_font_pt)
+    def _font_size_for_label(self, label: str, height_px=None) -> float:
+        sizes = {"doc_title": self.cfg.doc_title_font_pt, "paragraph_title": self.cfg.paragraph_title_font_pt,
+                 "figure_title": self.cfg.figure_title_font_pt, "header": self.cfg.header_font_pt,
+                 "footer": self.cfg.footer_font_pt, "footnote": self.cfg.footer_font_pt,
+                 "number": self.cfg.number_font_pt}
+        base=sizes.get(str(label).lower(),self.cfg.body_font_pt)
+        reference=self._reference_text_height_px
+        if not self.cfg.adaptive_font or reference is None or height_px is None or reference<=0:
+            return base
+        # Scale conservatively. Text bbox includes ascenders, descenders and
+        # crop padding; it is not an exact measure of points.
+        ratio=max(.65,min(1.55,float(height_px)/reference))
+        estimated=base*(.30+.70*ratio)
+        return max(self.cfg.adaptive_font_min_pt,min(self.cfg.adaptive_font_max_pt,estimated))
 
-    def _style_run(self, run, label: str) -> None:
+    def _style_run(self, run, label: str, height_px=None) -> None:
         run.font.name = self.cfg.font_name
-        run.font.size = Pt(self._font_size_for_label(label))
+        run.font.size = Pt(self._font_size_for_label(label,height_px))
         run.bold = label in self.cfg.bold_labels
         run.italic = label in self.cfg.italic_labels
 
@@ -809,6 +901,9 @@ class AbsoluteDocxRebuilder:
         fmt.space_after = Pt(0)
         fmt.left_indent = Pt(0)
         fmt.right_indent = Pt(0)
+        fmt.first_line_indent = Pt(0)
+        fmt.keep_with_next = False
+        fmt.keep_together = False
 
     @staticmethod
     def _set_table_layout_fixed(table):

@@ -95,13 +95,26 @@ def run_app():
                 events.put(("ready",))
             except Exception as exc:
                 import traceback
+                import os
+                import platform
+                from pathlib import Path
 
-                detail = traceback.format_exc()
+                detail = (
+                    f"Frozen: {getattr(sys, 'frozen', False)}\n"
+                    f"Executable: {sys.executable}\n"
+                    f"_MEIPASS: {getattr(sys, '_MEIPASS', 'N/A')}\n"
+                    f"APP_DIR: {root_dir}\n"
+                    f"CWD: {os.getcwd()}\n"
+                    f"Platform: {platform.platform()}\n\n"
+                    f"{traceback.format_exc()}"
+                )
 
-                print("\n" + "=" * 80)
-                print("[STARTUP ERROR]")
-                print(detail)
-                print("=" * 80 + "\n", flush=True)
+                try:
+                    exe_dir = Path(sys.executable).resolve().parent
+                    log_file = exe_dir / "startup_error.txt"
+                    log_file.write_text(detail, encoding="utf-8")
+                except Exception:
+                    pass
 
                 events.put(("error", str(exc), detail))
 

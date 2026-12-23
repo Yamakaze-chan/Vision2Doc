@@ -48,6 +48,17 @@ ALIASES = {
     "figure_title": "figure_title",
 
     "vision_labels": "vision",
+    "title": "doc_title",
+    "heading": "paragraph_title",
+    "caption": "vision_title",
+    "header_image": "image",
+    "footer_image": "image",
+    "signature": "image",
+    "seal": "image",
+    "figure": "image",
+    "chart": "image",
+    "flowchart": "image",
+    "page_number": "number",
 }
 
 LABEL_PRIORITY = {
@@ -127,6 +138,14 @@ def bbox_intersection(a, b) -> float:
     if x2 <= x1 or y2 <= y1:
         return 0.0
     return (x2 - x1) * (y2 - y1)
+
+
+VISUAL_FAMILY = {"vision", "image", "chart", "flowchart", "figure", "seal"}
+PROTECTED_FAMILY = VISUAL_FAMILY | {"formula", "table"}
+
+
+def coverage_of(candidate, container) -> float:
+    return bbox_intersection(candidate, container) / max(1.0, bbox_area(candidate))
 
 
 def bbox_iou(a, b) -> float:
@@ -285,7 +304,7 @@ def merge_multiscale_recovery(boxes):
                 if (
                     clabel in {"text", "aside_text"}
                     and elabel in TEXT_FAMILY
-                    and coverage >= 0.88
+                    and coverage_of(cb, eb) >= 0.88
                     and v >= 0.72
                 ):
                     drop_reason = "tile_text_inside_full_block"
@@ -298,6 +317,19 @@ def merge_multiscale_recovery(boxes):
                         drop_reason = "tile_text_overlap_full"
                         matched = existing
                         break
+
+            # Do not produce separate text inside an already preserved visual.
+            # Table text must remain available to the borderless table analyser.
+            elif clabel in TEXT_FAMILY and elabel in VISUAL_FAMILY:
+                if coverage_of(cb, eb) >= .93:
+                    drop_reason = "tile_text_owned_by_visual"
+                    matched = existing
+                    break
+            elif clabel in VISUAL_FAMILY and elabel in VISUAL_FAMILY:
+                if bbox_iou(cb, eb) >= .55 or coverage_of(cb, eb) >= .94:
+                    drop_reason = "tile_duplicate_visual"
+                    matched = existing
+                    break
 
             # Formula duplicates
             elif clabel == "formula" and elabel == "formula":
@@ -424,6 +456,30 @@ def _line_is_formula_only(box):
     return has_formula and not has_text
 
 
+def _formula_segment_count(box) -> int:
+    return sum(
+        1
+        for seg in (box.get("segments") or [])
+        if str(seg.get("type") or "").lower() == "formula"
+        and str(seg.get("latex") or "").strip()
+    )
+
+
+def _copy_stronger_semantic_label(target, other):
+    """Keep the stronger title/text label without replacing richer segments."""
+    tlabel = effective_label(target)
+    olabel = effective_label(other)
+    if LABEL_PRIORITY.get(olabel, 0) > LABEL_PRIORITY.get(tlabel, 0):
+        # At this late stage effective_label() still gives precedence to the raw
+        # label, so promote both fields.
+        target["label"] = olabel
+        target["normalized_label"] = olabel
+        sub = str(target.get("sub_label") or "")
+        if sub:
+            suffix = sub.split("_line_", 1)[1] if "_line_" in sub else "1"
+            target["sub_label"] = f"{olabel}_line_{suffix}"
+
+
 def deduplicate_final_text_lines(boxes):
     """
     Cleanup mạnh ở LINE LEVEL sau TextLineSplitter/VietOCR.
@@ -469,16 +525,34 @@ def deduplicate_final_text_lines(boxes):
         if duplicate is None:
             kept.append(candidate)
         else:
+            # Never let line-level de-duplication throw away inline math. A
+            # semantic title tile can overlap a fuller text line; preserve the
+            # line with more formula segments and copy the stronger label onto it.
+            cand_formula = _formula_segment_count(candidate)
+            kept_formula = _formula_segment_count(duplicate)
+            removed_box = candidate
+            kept_box = duplicate
+
+            if cand_formula > kept_formula:
+                idx = kept.index(duplicate)
+                replacement = dict(candidate)
+                _copy_stronger_semantic_label(replacement, duplicate)
+                kept[idx] = replacement
+                removed_box = duplicate
+                kept_box = replacement
+            else:
+                _copy_stronger_semantic_label(duplicate, candidate)
+
             removed.append({
                 "reason": "final_same_line_geometry",
-                "removed_label": effective_label(candidate),
-                "removed_bbox": candidate.get("coordinate"),
-                "removed_text": candidate.get("text", ""),
-                "removed_source": candidate.get("detect_source"),
-                "kept_label": effective_label(duplicate),
-                "kept_bbox": duplicate.get("coordinate"),
-                "kept_text": duplicate.get("text", ""),
-                "kept_source": duplicate.get("detect_source"),
+                "removed_label": effective_label(removed_box),
+                "removed_bbox": removed_box.get("coordinate"),
+                "removed_text": removed_box.get("text", ""),
+                "removed_source": removed_box.get("detect_source"),
+                "kept_label": effective_label(kept_box),
+                "kept_bbox": kept_box.get("coordinate"),
+                "kept_text": kept_box.get("text", ""),
+                "kept_source": kept_box.get("detect_source"),
             })
 
     result = passthrough + kept

@@ -26,15 +26,17 @@ from src.preprocessing import (
     ImagePreprocessor, PreprocessConfig,
     DocumentPreprocessor, DocumentPreprocessConfig, load_image_oriented,
 )
-from src.core.layout_multiscale import predict_layout_multiscale, deduplicate_layout_boxes
+from src.core.layout_multiscale import predict_layout_multiscale
+from src.core.layout_engine import refine_layout, sanitize_boxes, conflicting_visual_owner, write_layout_diagnostics
+from src.core.residual_recovery import recover_unassigned_text_lines
+from src.core.text_row_geometry import repair_merged_text_lines
 from src.core.layout_cleanup import (
     effective_label,
     force_effective_labels,
-    merge_multiscale_recovery,
-    resolve_layout_overlaps,
     deduplicate_final_text_lines,
 )
 from src.reconstruction.docx_rebuilder_flow import AbsoluteDocxRebuilder, RebuildConfig
+from src.reconstruction.omml_math import normalize_formula_latex
 
 INPUT_DIR = APP_DIR / "input"
 OUTPUT_DIR = APP_DIR / "output"
@@ -52,6 +54,9 @@ TEXT_LABELS = {
     "number",
     "formula_number",
 }
+
+PIPELINE_PATCH_VERSION = "V16-layout-phase2"
+
 
 
 # =========================================================
@@ -85,6 +90,8 @@ LAYOUT_TILE_ROWS = 2
 LAYOUT_TILE_COLS = 2
 LAYOUT_TILE_OVERLAP = 0.20
 LAYOUT_SAVE_DEBUG_TILES = True
+# Desktop quality first. Set True only after benchmarking recall.
+LAYOUT_ADAPTIVE_TILES = False
 
 
 def get_font(size=13):
@@ -131,6 +138,156 @@ def has_ink(image, bbox, threshold=0.008):
     return np.mean(gray < 190) >= threshold
 
 
+
+def text_fragment_stats(image, bbox):
+    """Geometry/ink stats used to reject tiny OCR crops before VietOCR sees them."""
+    h, w = image.shape[:2]
+    x1, y1, x2, y2 = map(int, bbox)
+    x1, x2 = max(0, x1), min(w, x2)
+    y1, y2 = max(0, y1), min(h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return {"width": 0, "height": 0, "ink_ratio": 0.0, "components": 0, "tight_width": 0, "tight_height": 0}
+
+    crop = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+
+    # Remove one-pixel crop borders; they are often remnants of table/formula masks.
+    if mask.shape[0] > 4 and mask.shape[1] > 4:
+        mask[:1, :] = 0
+        mask[-1:, :] = 0
+        mask[:, :1] = 0
+        mask[:, -1:] = 0
+
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return {"width": x2-x1, "height": y2-y1, "ink_ratio": 0.0, "components": 0, "tight_width": 0, "tight_height": 0}
+
+    n, _, cc_stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    components = 0
+    for i in range(1, n):
+        _, _, cw, ch, area = cc_stats[i]
+        if area >= 2 and cw >= 1 and ch >= 2:
+            components += 1
+
+    return {
+        "width": x2 - x1,
+        "height": y2 - y1,
+        "ink_ratio": float(np.mean(mask > 0)),
+        "components": components,
+        "tight_width": int(xs.max() - xs.min() + 1),
+        "tight_height": int(ys.max() - ys.min() + 1),
+    }
+
+
+def _fragment_reference_height(st, line_height):
+    """Return the glyph-scale height for formula-adjacent text fragments.
+
+    A mixed line that contains a tall fraction/system can be 2-3x taller than
+    the surrounding prose. Using the *parent line height* to judge a short word
+    such as ``và`` or ``Cho biểu thức`` makes perfectly valid text look like a
+    tiny hallucinated crop. V12 derives the scale from the fragment's own ink.
+    """
+    line_h = max(1.0, float(line_height))
+    tight_h = max(1.0, float(st.get("tight_height") or 0))
+    box_h = max(1.0, float(st.get("height") or 0))
+    # Tight ink is the best signal; allow a little breathing room but never let
+    # a tall neighbouring fraction dominate the decision.
+    ref = max(8.0, min(line_h, max(tight_h * 1.18, min(box_h, tight_h * 1.35))))
+    return ref
+
+
+def should_ocr_text_fragment(image, bbox, line_height, *, min_ink_ratio=0.0035):
+    """Reject genuinely tiny residual crops without deleting real short words."""
+    st = text_fragment_stats(image, bbox)
+    width = st["width"]
+    height = st["height"]
+    ref_h = _fragment_reference_height(st, line_height)
+
+    if width < 8 or height < 4 or st["ink_ratio"] < min_ink_ratio:
+        return False
+
+    # Use the fragment's own glyph height, not a tall formula's line height.
+    if width < max(12.0, ref_h * 0.65):
+        return False
+
+    if st["tight_width"] < max(4.0, ref_h * 0.24) and st["components"] <= 2:
+        return False
+
+    if width < ref_h * 1.05 and st["components"] <= 1:
+        return False
+
+    return True
+
+
+def plausible_fragment_text(text, bbox, line_height, image=None):
+    """Post-OCR sanity check for formula-adjacent text fragments.
+
+    V11 compared character density against the parent line height. On a line
+    containing a fraction this incorrectly discarded e.g. ``Cho biểu thức`` and
+    the connector ``và``. V12 compares against the fragment's own visual height.
+    """
+    value = str(text or "").strip()
+    if not value:
+        return False
+
+    x1, y1, x2, y2 = map(float, bbox)
+    width = max(1.0, x2 - x1)
+    box_h = max(1.0, y2 - y1)
+    if image is not None:
+        st = text_fragment_stats(image, bbox)
+        ref_h = _fragment_reference_height(st, line_height)
+    else:
+        ref_h = max(8.0, min(max(1.0, float(line_height)), box_h))
+    compact_len = len(re.sub(r"\s+", "", value))
+
+    if width < ref_h * 3.0:
+        max_chars = max(3, int(round(width / max(1.0, ref_h * 0.34))) + 2)
+        if compact_len > max_chars:
+            return False
+
+    return True
+
+
+def filter_formula_detections(layout_boxes, image_shape):
+    """Remove only degenerate/tiny formula detections before masking text OCR.
+
+    Small real inline expressions are preserved; this targets 1-5 px noise boxes
+    that otherwise create blank holes and tiny neighbouring OCR crops.
+    """
+    h, w = image_shape[:2]
+    min_side = max(5, int(round(min(h, w) * 0.0015)))
+    min_area = max(36, int(round(h * w * 0.000002)))
+    candidates = []
+
+    for box in layout_boxes or []:
+        if effective_label(box) != "formula":
+            continue
+        b = box.get("coordinate")
+        if not b:
+            continue
+        x1, y1, x2, y2 = map(int, b)
+        bw, bh = x2 - x1, y2 - y1
+        if bw < min_side or bh < min_side or bw * bh < min_area:
+            print(f"  [DROP TINY FORMULA] bbox={b} size={bw}x{bh}")
+            continue
+        candidates.append({"bbox": [x1, y1, x2, y2], "score": float(box.get("score") or 0.0)})
+
+    # Geometry de-dup so the mask/router sees each formula once.
+    candidates.sort(key=lambda item: (item["score"], bbox_area_local(item["bbox"])), reverse=True)
+    kept = []
+    for item in candidates:
+        if any(same_formula_region(item["bbox"], k["bbox"], iou_threshold=0.42) for k in kept):
+            continue
+        kept.append(item)
+    return [item["bbox"] for item in kept]
+
+
+def bbox_area_local(bbox):
+    x1, y1, x2, y2 = map(float, bbox)
+    return max(0.0, x2-x1) * max(0.0, y2-y1)
+
+
 def expand_bbox(bbox, image_shape, pad_x=0, pad_y=0):
     """Mở rộng bbox nhưng không vượt khỏi ảnh."""
     h, w = image_shape[:2]
@@ -159,16 +316,28 @@ def inset_bbox(bbox, image_shape, pad=4):
     ]
 
 
-QUESTION_TITLE_RE = re.compile(r"^\\s*C[aâ]u\\s*\\d+", re.IGNORECASE)
-
-
 def infer_ocr_line_label(text, current_label):
-    """Promote câu hỏi thi bị layout detector gom vào text block thành paragraph_title."""
-    label = str(current_label or "").lower()
-    value = str(text or "").strip()
-    if label == "text" and QUESTION_TITLE_RE.match(value):
-        return "paragraph_title"
-    return label
+    """Preserve the detector/layout semantic label.
+
+    OCR text is content, not layout evidence.  Do not promote/demote labels from
+    language-specific words or numbering patterns; that made the pipeline fit a
+    single test document instead of general photographed documents.
+    """
+    return str(current_label or "").lower()
+
+
+def _compose_segments_text(segments):
+    parts = []
+    for seg in segments or []:
+        if seg.get("type") == "formula":
+            value = str(seg.get("latex") or "").strip()
+            if value:
+                parts.append(f"\\({value}\\)")
+        else:
+            value = str(seg.get("text") or "").strip()
+            if value:
+                parts.append(value)
+    return " ".join(parts).strip()
 
 
 def map_bbox_between_shapes(bbox, from_shape, to_shape):
@@ -254,6 +423,60 @@ def same_formula_region(a, b, iou_threshold=0.55):
     )
 
 
+def formula_region_is_captured(region, captured_boxes, coverage_threshold=0.56):
+    """Return True when a deferred detector box is already represented by math segments.
+
+    V11 could emit a second standalone formula when one large detector box had
+    been safely split into two inline equations. IoU with either child alone is
+    small, so simple pairwise de-duplication misses it. V12 measures the union
+    coverage of all captured formula rectangles over the deferred region.
+    """
+    if not region or not captured_boxes:
+        return False
+    rx1, ry1, rx2, ry2 = map(float, region)
+    rw, rh = max(1.0, rx2-rx1), max(1.0, ry2-ry1)
+    area = rw * rh
+
+    # Fast containment case for small detector fragments such as x_1/x_2 that
+    # were already merged into one trustworthy inline formula segment.
+    rcx, rcy = (rx1+rx2)/2.0, (ry1+ry2)/2.0
+    for cb in captured_boxes:
+        cx1, cy1, cx2, cy2 = map(float, cb)
+        if cx1 <= rcx <= cx2 and cy1 <= rcy <= cy2:
+            inter = max(0.0, min(rx2,cx2)-max(rx1,cx1)) * max(0.0, min(ry2,cy2)-max(ry1,cy1))
+            if inter / area >= 0.45:
+                return True
+
+    # Exact rectangle-union coverage inside the deferred box via x sweep.
+    rects=[]
+    for cb in captured_boxes:
+        x1=max(rx1,float(cb[0])); y1=max(ry1,float(cb[1])); x2=min(rx2,float(cb[2])); y2=min(ry2,float(cb[3]))
+        if x2>x1 and y2>y1:
+            rects.append((x1,y1,x2,y2))
+    if not rects:
+        return False
+    xs=sorted({rx1,rx2,*[r[0] for r in rects],*[r[2] for r in rects]})
+    covered=0.0
+    for xa,xb in zip(xs[:-1],xs[1:]):
+        if xb<=xa: continue
+        intervals=[]
+        for x1,y1,x2,y2 in rects:
+            if x1 < xb and x2 > xa:
+                intervals.append((y1,y2))
+        if not intervals: continue
+        intervals.sort()
+        ya,yb=intervals[0]
+        ycov=0.0
+        for a,b in intervals[1:]:
+            if a<=yb:
+                yb=max(yb,b)
+            else:
+                ycov += yb-ya; ya,yb=a,b
+        ycov += yb-ya
+        covered += (xb-xa)*ycov
+    return covered / area >= float(coverage_threshold)
+
+
 def bbox_center_inside(inner_bbox, outer_bbox):
     x1, y1, x2, y2 = map(float, inner_bbox)
     ox1, oy1, ox2, oy2 = map(float, outer_bbox)
@@ -262,8 +485,214 @@ def bbox_center_inside(inner_bbox, outer_bbox):
     return ox1 <= cx <= ox2 and oy1 <= cy <= oy2
 
 
+def formula_latex_is_plausible(latex: str) -> bool:
+    """Reject FormulaNet outputs that are clearly environment/noise tokens.
+
+    A rejected detection is routed back through text OCR instead of deleting the
+    corresponding pixels from the line. This is deliberately conservative: a
+    short mathematical symbol such as ``x`` is allowed, while bare words such as
+    ``array``/``aligned`` or long English-looking hallucinations are not.
+    """
+    value = normalize_formula_latex(latex) if latex else ""
+    if not value:
+        return False
+
+    compact = re.sub(r"\s+", "", value)
+    lowered = compact.lower().strip(".;,:()[]{}")
+    if not lowered:
+        return False
+
+    env_only = {
+        "array", "aligned", "alignedat", "matrix", "smallmatrix",
+        "pmatrix", "bmatrix", "bmatrix", "vmatrix", "cases", "split",
+        "gathered", "begin", "end",
+    }
+    if lowered in env_only:
+        return False
+
+    # A control/environment wrapper with no real body is not an equation.
+    body_probe = re.sub(r"\\(?:begin|end)\{[^{}]+\}", "", value)
+    body_probe = re.sub(r"\\[A-Za-z]+\*?", "", body_probe)
+    body_probe = re.sub(r"[\s{}\\&]", "", body_probe)
+    if not body_probe:
+        return False
+
+    # Normal mathematical signals. Long alphabetic-only outputs without any of
+    # these are a common FormulaNet false positive on normal Vietnamese text.
+    has_math_signal = bool(re.search(
+        r"[0-9=+\-*/^_<>≤≥√∑∫{}()[\]]|"
+        r"\\(?:frac|dfrac|tfrac|sqrt|begin|sin|cos|tan|cot|log|ln|"
+        r"therefore|ctherefore|perp|parallel|angle|cdot|times)\b",
+        value,
+    ))
+    alpha_only = re.fullmatch(r"[A-Za-z]+", compact)
+    if alpha_only and len(compact) >= 4 and not has_math_signal:
+        return False
+
+    # Raw environment names embedded as ordinary text indicate a broken crop.
+    if re.search(r"(?i)\b(?:begin|end)\s*(?:array|aligned|matrix|cases)\b", value):
+        return False
+
+    return True
+
+
+def formula_box_is_substantial(bbox, line_bbox) -> bool:
+    """Keep trivial one-glyph math inside VietOCR instead of fragmenting a line.
+
+    Single letters such as A/x/y are normally read better as part of the text
+    line. Tall fractions and real equations are still routed to FormulaNet.
+    """
+    fx1, fy1, fx2, fy2 = map(float, bbox)
+    lx1, ly1, lx2, ly2 = map(float, line_bbox)
+    fw = max(1.0, fx2 - fx1)
+    fh = max(1.0, fy2 - fy1)
+    lh = max(1.0, ly2 - ly1)
+
+    # Tall object => fraction/radical/system; always preserve as math.
+    if fh >= lh * 1.20:
+        return True
+    # Wide expression => equation/expression rather than a single glyph.
+    if fw >= lh * 1.35:
+        return True
+    # Medium-sized expressions can still be real x^2 / x_1 style math.
+    if fw >= lh * 0.95 and fh >= lh * 0.78:
+        return True
+    return False
+
+
+def _formula_output_suspicious(latex: str) -> bool:
+    value = normalize_formula_latex(latex) if latex else ""
+    compact = re.sub(r"\s+", " ", value).strip()
+    if not compact:
+        return True
+    if "==" in compact or "=== " in compact:
+        return True
+    # FormulaNet sometimes turns a Vietnamese connector inside one oversized
+    # formula crop into stray alphabetic tokens such as ``a a==``.
+    if re.search(r"(?<!\\)\b[A-Za-z]{2,}\b", compact):
+        allowed = {"sin", "cos", "tan", "cot", "log", "ln", "lim"}
+        words = {w.lower() for w in re.findall(r"(?<!\\)\b[A-Za-z]{2,}\b", compact)}
+        if any(w not in allowed for w in words):
+            return True
+    if re.search(r"(?:^|\s)[A-Za-z](?:\s+[A-Za-z]){1,}(?:\s|=|$)", compact):
+        return True
+    return False
+
+
+def _local_numeric_superscript_boxes(image, bbox, max_boxes=4):
+    """Locate base+numeric-superscript micro-expressions inside a short formula.
+
+    This does not classify the digit itself. It only finds script geometry so a
+    second, much tighter FormulaNet pass can verify e.g. x^4 independently from
+    the full polynomial. Returned boxes are page coordinates, left-to-right.
+    """
+    if image is None:
+        return []
+    H,W=image.shape[:2]
+    x1,y1,x2,y2=map(int,bbox)
+    x1,x2=max(0,x1),min(W,x2); y1,y2=max(0,y1),min(H,y2)
+    if x2<=x1 or y2<=y1:
+        return []
+    crop=image[y1:y2,x1:x2]
+    gray=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY) if crop.ndim==3 else crop
+    _,mask=cv2.threshold(gray,0,255,cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)
+    n,_,stats,_=cv2.connectedComponentsWithStats(mask,8)
+    comps=[]
+    for i in range(1,n):
+        x,y,cw,ch,area=map(int,stats[i])
+        if area<3 or cw<1 or ch<2:
+            continue
+        # Ignore very long fraction/rule remnants; this verifier is for simple
+        # one-line script geometry only.
+        if cw >= mask.shape[1]*0.40 and ch <= 3:
+            continue
+        comps.append((x,y,cw,ch,area))
+    if len(comps)<2:
+        return []
+    heights=np.array([c[3] for c in comps],dtype=np.float32)
+    tall=[c for c in comps if c[3] >= max(6.0,float(np.percentile(heights,60))*0.85)]
+    if not tall:
+        return []
+    main_h=float(np.median([c[3] for c in tall]))
+    baseline=float(np.median([c[1]+c[3] for c in tall]))
+    supers=[]
+    for c in comps:
+        cx=c[0]+c[2]/2.0; bottom=c[1]+c[3]
+        if c[3] <= main_h*0.82 and bottom <= baseline-main_h*0.12:
+            # Find nearest normal-height base glyph on the left.
+            bases=[]
+            for b in tall:
+                bcx=b[0]+b[2]/2.0
+                gap=c[0]-(b[0]+b[2])
+                if bcx < cx and gap <= main_h*0.95 and (cx-bcx) <= main_h*1.8:
+                    bases.append((cx-bcx,b))
+            if not bases:
+                continue
+            base=min(bases,key=lambda t:t[0])[1]
+            bx1=min(base[0],c[0]); by1=min(base[1],c[1]); bx2=max(base[0]+base[2],c[0]+c[2]); by2=max(base[1]+base[3],c[1]+c[3])
+            padx=max(2,int(round(main_h*0.18))); pady=max(2,int(round(main_h*0.15)))
+            supers.append([max(0,x1+bx1-padx),max(0,y1+by1-pady),min(W,x1+bx2+padx),min(H,y1+by2+pady)])
+    # Deduplicate overlapping micro boxes.
+    out=[]
+    for b in sorted(supers,key=lambda z:z[0]):
+        if out and bbox_iou(out[-1],b) >= 0.45:
+            out[-1]=[min(out[-1][0],b[0]),min(out[-1][1],b[1]),max(out[-1][2],b[2]),max(out[-1][3],b[3])]
+        else:
+            out.append(b)
+    return out[:max_boxes]
+
+
+def _verify_numeric_superscripts_locally(image, bbox, latex, formula_recognizer):
+    """Replace numeric exponents only with a 2-of-3 local FormulaNet consensus."""
+    value=str(latex or "")
+    matches=list(re.finditer(r"\^\{([0-9]+)\}|\^([0-9]+)",value))
+    if not matches:
+        return value
+    micro=_local_numeric_superscript_boxes(image,bbox,max_boxes=len(matches)+1)
+    if not micro:
+        return value
+    # We can only map script occurrences safely when visual and LaTeX counts agree.
+    if len(micro) != len(matches):
+        return value
+    replacements=[]
+    for mb in micro:
+        candidates=[]
+        try:
+            first=formula_recognizer.recognize_crop(image,mb,padding=1)
+            if first: candidates.append(normalize_formula_latex(first))
+            if hasattr(formula_recognizer,"recognize_crop_variants"):
+                for v in formula_recognizer.recognize_crop_variants(image,mb,padding=1):
+                    if v: candidates.append(normalize_formula_latex(v))
+        except Exception as exc:
+            print(f"  [SCRIPT VERIFY ERROR] bbox={mb} -> {exc}")
+            candidates=[]
+        digits=[]
+        for cand in candidates:
+            m=re.search(r"\^\{([0-9]+)\}|\^([0-9]+)",cand or "")
+            if m:
+                digits.append(m.group(1) or m.group(2))
+        if not digits:
+            replacements.append(None); continue
+        counts={d:digits.count(d) for d in set(digits)}
+        winner=max(counts,key=counts.get)
+        replacements.append(winner if counts[winner] >= 2 else None)
+    if not any(replacements):
+        return value
+    pieces=[]; last=0
+    for m,new_digit in zip(matches,replacements):
+        pieces.append(value[last:m.start()])
+        if new_digit and new_digit != (m.group(1) or m.group(2)):
+            pieces.append("^{"+new_digit+"}")
+            print(f"  [SCRIPT LOCAL VERIFY] {(m.group(1) or m.group(2))!r} -> {new_digit!r} bbox={bbox}")
+        else:
+            pieces.append(m.group(0))
+        last=m.end()
+    pieces.append(value[last:])
+    return "".join(pieces)
+
+
 def recognize_formula_cached(image, bbox, formula_recognizer, cache=None, padding=2):
-    """OCR formula một lần cho mỗi crop bbox để giảm gọi FormulaNet lặp lại."""
+    """OCR formula once, with a targeted multi-view retry for hard crops."""
     key = tuple(int(v) for v in bbox)
     if cache is not None and key in cache:
         return cache[key]
@@ -273,13 +702,57 @@ def recognize_formula_cached(image, bbox, formula_recognizer, cache=None, paddin
         bbox=list(key),
         padding=padding,
     )
-    latex = latex.strip() if latex else ""
+    latex = normalize_formula_latex(latex) if latex else ""
+
+    h = max(1, key[3] - key[1])
+    w = max(1, key[2] - key[0])
+    small_superscript_candidate = h <= 46 and w >= 70 and bool(re.search(r"\^|\{[0-9]+\}", latex))
+    needs_retry = (not formula_latex_is_plausible(latex)) or _formula_output_suspicious(latex) or small_superscript_candidate
+
+    if needs_retry and hasattr(formula_recognizer, "recognize_crop_variants"):
+        try:
+            raw_candidates = formula_recognizer.recognize_crop_variants(
+                image=image, bbox=list(key), padding=padding
+            )
+        except Exception as exc:
+            raw_candidates = []
+            print(f"  [FORMULA RETRY ERROR] bbox={list(key)} -> {exc}")
+
+        candidates = []
+        for value in [latex, *raw_candidates]:
+            normalized = normalize_formula_latex(value) if value else ""
+            if normalized and normalized not in candidates:
+                candidates.append(normalized)
+
+        plausible = [v for v in candidates if formula_latex_is_plausible(v)]
+        if plausible:
+            # Exact majority is the safest way to resolve x^2/x^4 ambiguity.
+            counts = {v: 0 for v in plausible}
+            for value in [normalize_formula_latex(v) if v else "" for v in [latex, *raw_candidates]]:
+                if value in counts:
+                    counts[value] += 1
+            winner = max(plausible, key=lambda v: counts.get(v, 0))
+            if counts.get(winner, 0) >= 2:
+                latex = winner
+            elif not formula_latex_is_plausible(latex) or _formula_output_suspicious(latex):
+                clean = [v for v in plausible if not _formula_output_suspicious(v)]
+                latex = clean[0] if clean else plausible[0]
+            if len(candidates) > 1:
+                print(f"  [FORMULA MULTIVIEW] bbox={list(key)} -> {candidates} | chosen={latex!r}")
+
+    # V12: for short one-line formulas, verify numeric superscripts on isolated
+    # base+script crops. A replacement requires 2-of-3 local FormulaNet views,
+    # so this cannot change an exponent from a single noisy retry.
+    if small_superscript_candidate and formula_latex_is_plausible(latex):
+        latex = _verify_numeric_superscripts_locally(
+            image=image, bbox=list(key), latex=latex, formula_recognizer=formula_recognizer
+        )
 
     if cache is not None:
         cache[key] = latex
     return latex
 
-def build_text_ocr_image(image, formula_boxes, pad_ratio=0.12, min_pad=4, max_pad=18):
+def build_text_ocr_image(image, formula_boxes, pad_ratio=0.02, min_pad=1, max_pad=3):
     """
     Tạo ảnh CHỈ dành cho VietOCR.
 
@@ -308,6 +781,291 @@ def build_text_ocr_image(image, formula_boxes, pad_ratio=0.12, min_pad=4, max_pa
         cv2.rectangle(masked, (bx1, by1), (bx2, by2), (255, 255, 255), -1)
 
     return masked
+
+
+
+def tight_ink_bbox(image, bbox, *, pad_ratio=0.08, min_component_area=2):
+    """Return the tight ink bbox inside ``bbox`` in page coordinates.
+
+    Used only as a geometry hint. If no reliable ink exists, the original bbox
+    is returned so routing never loses content.
+    """
+    if image is None:
+        return [int(v) for v in bbox]
+    h, w = image.shape[:2]
+    x1, y1, x2, y2 = map(int, bbox)
+    x1, x2 = max(0, x1), min(w, x2)
+    y1, y2 = max(0, y1), min(h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return [x1, y1, x2, y2]
+
+    crop = image[y1:y2, x1:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    keep = np.zeros_like(mask)
+    for i in range(1, n):
+        cx, cy, cw, ch, area = stats[i]
+        if area < min_component_area or ch < 2:
+            continue
+        # Reject long border remnants.
+        if cw >= mask.shape[1] * 0.75 and ch <= 2:
+            continue
+        if ch >= mask.shape[0] * 0.80 and cw <= 2:
+            continue
+        keep[labels == i] = 255
+
+    ys, xs = np.where(keep > 0)
+    if len(xs) == 0:
+        return [x1, y1, x2, y2]
+
+    tx1, tx2 = int(xs.min()), int(xs.max()) + 1
+    ty1, ty2 = int(ys.min()), int(ys.max()) + 1
+    content_h = max(1, ty2 - ty1)
+    pad = max(2, min(6, int(round(content_h * pad_ratio))))
+    return [
+        max(x1, x1 + tx1 - pad),
+        max(y1, y1 + ty1 - pad),
+        min(x2, x1 + tx2 + pad),
+        min(y2, y1 + ty2 + pad),
+    ]
+
+
+def gap_has_text_like_ink(image, bbox, line_height):
+    """True only when a formula-gap looks like real text, not operators/noise."""
+    st = text_fragment_stats(image, bbox)
+    if st["width"] <= 0 or st["height"] <= 0:
+        return False
+    if st["ink_ratio"] < 0.004:
+        return False
+
+    # V12: measure against the connector's own glyph height. A fraction makes
+    # the parent line very tall, which previously caused the real word ``và``
+    # between two equations to be treated as an operator-sized gap and merged
+    # into one FormulaNet crop.
+    ref_h = _fragment_reference_height(st, line_height)
+    if st["components"] >= 3 and st["tight_width"] >= ref_h * 0.58:
+        return True
+    if st["components"] >= 2 and st["tight_width"] >= ref_h * 0.95:
+        return True
+    return False
+
+
+def merge_formula_boxes_for_line(image, line_bbox, formula_boxes):
+    """Cluster fragments that visually belong to the same inline expression.
+
+    PP-DocLayout can detect ``9x^2 - 12x + 4 = 0`` as several neighbouring
+    formula boxes. OCR'ing the tiny gaps between them is the main source of
+    hallucinated prefixes such as ``1978``/``1933``. V8 merges such boxes unless
+    the gap actually contains word-like text.
+    """
+    boxes = sorted(([int(v) for v in b] for b in (formula_boxes or [])), key=lambda b: (b[0], b[1]))
+    if len(boxes) <= 1:
+        return boxes
+
+    lx1, ly1, lx2, ly2 = map(int, line_bbox)
+    line_h = max(1, ly2 - ly1)
+    merged = [boxes[0]]
+
+    for b in boxes[1:]:
+        p = merged[-1]
+        v_inter = max(0, min(p[3], b[3]) - max(p[1], b[1]))
+        min_h = max(1, min(p[3] - p[1], b[3] - b[1]))
+        v_ratio = v_inter / min_h
+        center_dy = abs(((p[1] + p[3]) / 2.0) - ((b[1] + b[3]) / 2.0))
+        gap = max(0, b[0] - p[2])
+        near_same_row = v_ratio >= 0.22 or center_dy <= line_h * 0.55
+
+        should_merge = False
+        if near_same_row:
+            if gap <= max(4, int(round(line_h * 0.28))):
+                should_merge = True
+            elif gap <= max(8, int(round(line_h * 0.75))):
+                gap_box = [p[2], ly1, b[0], ly2]
+                should_merge = not gap_has_text_like_ink(image, gap_box, line_h)
+
+        if should_merge:
+            merged[-1] = [min(p[0], b[0]), min(p[1], b[1]), max(p[2], b[2]), max(p[3], b[3])]
+        else:
+            merged.append(b)
+    return merged
+
+
+def formula_box_has_script_geometry(image, bbox, line_bbox) -> bool:
+    """Allow small x_1/x_2/a^2 style detector boxes to stay on the math route.
+
+    V10 sent all small formula detections back to VietOCR. That avoids excessive
+    fragmentation, but it also makes real subscripts become ``xị``/``x2``.
+    We only opt a tiny box back in when its connected components have a clear
+    main-glyph + smaller raised/lowered script relationship.
+    """
+    x1, y1, x2, y2 = map(int, bbox)
+    lx1, ly1, lx2, ly2 = map(int, line_bbox)
+    lh = max(1, ly2 - ly1)
+    if x2 <= x1 or y2 <= y1 or (x2 - x1) > lh * 2.2:
+        return False
+    h, w = image.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        return False
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n, _, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+    comps = []
+    for i in range(1, n):
+        cx, cy, cw, ch, area = stats[i]
+        if area < 3 or ch < 3 or cw < 1:
+            continue
+        comps.append((cx, cy, cw, ch, area, centroids[i]))
+    if not (2 <= len(comps) <= 7):
+        return False
+    main = max(comps, key=lambda c: c[4])
+    mx, my, mw, mh, ma, mc = main
+    if mh < max(6, int(round(mask.shape[0] * 0.35))):
+        return False
+    for comp in comps:
+        if comp is main:
+            continue
+        cx, cy, cw, ch, area, cc = comp
+        if area > ma * 0.82:
+            continue
+        # Script is normally to the right of the main symbol and noticeably
+        # above/below its vertical centre.
+        rightish = cc[0] >= mc[0] + mw * 0.12
+        shifted = abs(cc[1] - mc[1]) >= max(2.0, mh * 0.16)
+        smallish = ch <= mh * 1.05
+        if rightish and shifted and smallish:
+            return True
+    return False
+
+
+def refine_formula_candidate_by_structure(image, line_bbox, bbox) -> list[list[int]]:
+    """Trim/split an oversized formula detection using tall math structure.
+
+    The detector can return one bbox for ``formula + và + formula`` or for a
+    tall expression followed by prose such as ``với x >= 0 ...``. Fractions and
+    radicals create a tall vertical ink envelope; normal prose does not. V11
+    partitions the candidate only at *real wide whitespace runs* and keeps the
+    partitions that contain tall-math evidence. This avoids recursive expansion
+    through every word in the trailing prose.
+    """
+    b = [int(v) for v in bbox]
+    x1, y1, x2, y2 = b
+    lx1, ly1, lx2, ly2 = map(int, line_bbox)
+    line_h = max(1, ly2 - ly1)
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    if bw < line_h * 3.0 or bh < line_h * 0.90:
+        return [b]
+
+    H, W = image.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(W, x2), min(H, y2)
+    crop = image[y1:y2, x1:x2]
+    if crop.size == 0:
+        return [b]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8), iterations=1)
+
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    glyph_heights = []
+    for i in range(1, n):
+        cx, cy, cw, ch, area = stats[i]
+        if area < 4 or ch < 2 or cw < 1:
+            continue
+        if cw >= mask.shape[1] * 0.72 and ch <= 3:
+            continue
+        if cw <= max(3, ch * 4) and ch <= mask.shape[0] * 0.78:
+            glyph_heights.append(ch)
+    if not glyph_heights:
+        return [b]
+    base_h = float(np.median(glyph_heights))
+    if base_h < 4:
+        return [b]
+
+    ink = mask > 0
+    spans = np.zeros(mask.shape[1], dtype=np.float32)
+    col_ink = np.sum(ink, axis=0).astype(np.float32)
+    for x in range(mask.shape[1]):
+        ys = np.flatnonzero(ink[:, x])
+        if ys.size:
+            spans[x] = float(ys[-1] - ys[0] + 1)
+
+    tall_threshold = max(base_h * 1.55, mask.shape[0] * 0.43)
+    tall = spans >= tall_threshold
+    if not np.any(tall):
+        return [b]
+
+    # Find genuine word/phrase gaps. Width threshold is intentionally larger
+    # than an ordinary inter-character gap, so operators and factors stay in
+    # the same formula island.
+    low = col_ink <= max(1.0, mask.shape[0] * 0.018)
+    min_gap = max(8, int(round(base_h * 0.55)))
+    gap_runs = []
+    st = None
+    for x, on in enumerate(low):
+        if on and st is None:
+            st = x
+        elif not on and st is not None:
+            if x - st >= min_gap:
+                gap_runs.append([st, x])
+            st = None
+    if st is not None and len(low) - st >= min_gap:
+        gap_runs.append([st, len(low)])
+
+    # Ignore outer whitespace; only internal gaps partition the candidate.
+    cuts = [int(round((a + z) / 2.0)) for a, z in gap_runs if a > 2 and z < mask.shape[1] - 2]
+    if not cuts:
+        return [b]
+
+    bounds = [0, *sorted(set(cuts)), mask.shape[1]]
+    groups = []
+    for a, z in zip(bounds[:-1], bounds[1:]):
+        if z - a < max(8, int(round(base_h * 0.8))):
+            continue
+        local_tall = tall[a:z]
+        # Small dilation lets the formula island own nearby y=/A=/parentheses.
+        if not np.any(local_tall):
+            continue
+        sub = mask[:, a:z]
+        ys, xs = np.where(sub > 0)
+        if len(xs) == 0:
+            continue
+        gx1 = a + int(xs.min())
+        gx2 = a + int(xs.max()) + 1
+        gy1 = int(ys.min())
+        gy2 = int(ys.max()) + 1
+        pad_x = max(2, int(round(base_h * 0.20)))
+        pad_y = max(2, int(round(base_h * 0.16)))
+        groups.append([
+            max(b[0], x1 + gx1 - pad_x),
+            max(b[1], y1 + gy1 - pad_y),
+            min(b[2], x1 + gx2 + pad_x),
+            min(b[3], y1 + gy2 + pad_y),
+        ])
+
+    if not groups:
+        return [b]
+
+    # Merge formula islands separated only by a modest operator-sized gap. Do
+    # not merge across a real word connector like "và".
+    merged = [groups[0]]
+    for g in groups[1:]:
+        p = merged[-1]
+        gap = g[0] - p[2]
+        if gap <= max(4, int(round(base_h * 0.38))):
+            p[0] = min(p[0], g[0]); p[1] = min(p[1], g[1])
+            p[2] = max(p[2], g[2]); p[3] = max(p[3], g[3])
+        else:
+            merged.append(g)
+
+    coverage = sum(max(0, g[2] - g[0]) for g in merged) / max(1.0, float(bw))
+    if len(merged) >= 2 or coverage <= 0.88:
+        print(f"  [FORMULA REFINE] {b} -> {merged}")
+        return merged
+    return [b]
 
 
 def formulas_in_line(line_bbox, formula_boxes, cell_bbox=None, min_vertical_overlap=0.18):
@@ -399,13 +1157,15 @@ def formulas_in_line(line_bbox, formula_boxes, cell_bbox=None, min_vertical_over
 
 
 
-def assign_formula_boxes_to_lines(lines, formula_boxes, region_bbox=None):
-    """
-    Gán mỗi formula vào TỐI ĐA một text line.
+def assign_formula_boxes_to_lines(lines, formula_boxes, region_bbox=None, text_image=None):
+    """Assign every formula to at most one physical OCR line.
 
-    Điều này tránh fraction/radical cao bị formulas_in_line() match vào 2 dòng
-    liền kề và OCR/ghi Word hai lần. Formula không gần dòng nào sẽ được trả
-    về ở `unassigned` để tạo formula-only line.
+    V5 routing rules:
+    - ownership is decided once here; ``read_mixed_line`` no longer re-runs a
+      second, slightly different geometry filter;
+    - tall fractions/systems are allowed when a line centre lies inside their
+      vertical span;
+    - a formula can never be duplicated into two neighbouring lines.
     """
     normalized_lines = [[int(v) for v in line] for line in (lines or [])]
     groups = [[] for _ in normalized_lines]
@@ -427,29 +1187,56 @@ def assign_formula_boxes_to_lines(lines, formula_boxes, region_bbox=None):
 
         for i, line in enumerate(normalized_lines):
             lx1, ly1, lx2, ly2 = line
+            lw = max(1.0, lx2 - lx1)
             lh = max(1.0, ly2 - ly1)
             lcy = (ly1 + ly2) / 2.0
+            ink_box = tight_ink_bbox(text_image, line) if text_image is not None else line
+            ix1, iy1, ix2, iy2 = map(float, ink_box)
 
             horizontal_inter = max(0.0, min(lx2, fx2) - max(lx1, fx1))
-            center_x_near = (lx1 - 0.20 * fw) <= fcx <= (lx2 + 0.20 * fw)
+            overlap_x_formula = horizontal_inter / fw
+            center_x_near = (lx1 - 0.18 * max(lh, fw)) <= fcx <= (lx2 + 0.18 * max(lh, fw))
             if horizontal_inter <= 0 and not center_x_near:
                 continue
 
             vertical_inter = max(0.0, min(ly2, fy2) - max(ly1, fy1))
             overlap_formula = vertical_inter / fh
             overlap_line = vertical_inter / lh
-            center_distance = abs(fcy - lcy) / lh
 
-            # Chỉ nhận line có quan hệ hình học hợp lý.
+            # Crucial for a brace/array that is taller than the text line.
+            line_center_inside_formula = (fy1 - 0.20 * lh) <= lcy <= (fy2 + 0.20 * lh)
+            formula_center_near_line = abs(fcy - lcy) <= max(0.95 * lh, 0.42 * fh)
+
             if not (
-                center_distance <= 1.15
-                or overlap_formula >= 0.16
-                or overlap_line >= 0.20
+                line_center_inside_formula
+                or formula_center_near_line
+                or overlap_formula >= 0.14
+                or overlap_line >= 0.18
             ):
                 continue
 
-            # Ưu tiên tâm Y gần line, sau đó ưu tiên overlap cao.
-            score = center_distance - 0.22 * max(overlap_formula, overlap_line)
+            # Normalize by a denominator that grows for tall formulas so a
+            # two-row system can still attach to the text immediately before it.
+            y_scale = max(lh, min(fh * 0.60, lh * 1.8))
+            center_distance = abs(fcy - lcy) / max(1.0, y_scale)
+
+            score = center_distance
+            score -= 0.42 * min(1.0, overlap_line)
+            score -= 0.20 * min(1.0, overlap_formula)
+            score -= 0.08 * min(1.0, overlap_x_formula)
+            if line_center_inside_formula:
+                score -= 0.24
+
+            # Inline expressions are usually immediately to the right of text.
+            # Reward the line whose actual text ink ends closest to the formula.
+            if text_image is not None:
+                if fx1 >= ix2 - 2:
+                    inline_gap = max(0.0, fx1 - ix2) / max(1.0, lh)
+                    score -= 0.26 / (1.0 + inline_gap)
+                elif fx2 <= ix1 + 2:
+                    inline_gap = max(0.0, ix1 - fx2) / max(1.0, lh)
+                    score -= 0.08 / (1.0 + inline_gap)
+
             if score < best_score:
                 best_score = score
                 best_index = i
@@ -459,10 +1246,17 @@ def assign_formula_boxes_to_lines(lines, formula_boxes, region_bbox=None):
         else:
             groups[best_index].append(fb)
 
-    for group in groups:
-        group.sort(key=lambda b: (b[0], b[1]))
+    # V11: do NOT union formula boxes at the ownership stage. A tiny false
+    # formula detection on a connector word (e.g. "và") can otherwise bridge
+    # two correct formula detections into one huge crop before the small box has
+    # a chance to be rejected. read_mixed_line() performs the safe merge later,
+    # after tiny/text-like candidates have been filtered.
+    for i, group in enumerate(groups):
+        groups[i] = sorted(group, key=lambda b: (b[0], b[1]))
+
     unassigned.sort(key=lambda b: (b[1], b[0]))
     return groups, unassigned
+
 
 def read_mixed_line(
     image,
@@ -474,45 +1268,109 @@ def read_mixed_line(
     text_ocr_image=None,
     formula_cache=None,
 ):
-    """
-    Đọc một dòng xen kẽ TEXT + FORMULA.
+    """Read one physical line as ordered TEXT + FORMULA segments.
 
-    Quy tắc quan trọng:
-    - FormulaRecognizer luôn đọc `image` gốc.
-    - VietOCR luôn đọc `text_ocr_image` đã mask formula.
-    - Nếu caller không truyền text_ocr_image thì tự tạo bản mask cục bộ.
-
-    Như vậy formula không thể bị VietOCR đọc lại thành text.
+    V9 deliberately avoids the old global formula mask. A layout detector is
+    allowed to be imperfect: formula candidates are validated first, and any
+    candidate rejected by FormulaNet is simply returned to normal text OCR.
+    This preserves words/numbers instead of turning them into blank holes.
     """
     line = [int(v) for v in line_bbox]
     lx1, ly1, lx2, ly2 = line
     line_h = max(1, ly2 - ly1)
 
-    fboxes = formulas_in_line(
-        line,
-        formula_boxes,
-        cell_bbox=cell_bbox,
-    )
+    candidates = []
+    rejected_formula_boxes = []
+    for fb in formula_boxes or []:
+        b = [int(v) for v in fb]
+        if cell_bbox is not None:
+            cx1, cy1, cx2, cy2 = map(int, cell_bbox)
+            fcx = (b[0] + b[2]) / 2.0
+            fcy = (b[1] + b[3]) / 2.0
+            if not (cx1 <= fcx <= cx2 and cy1 <= fcy <= cy2):
+                continue
+            b = [max(cx1, b[0]), max(cy1, b[1]), min(cx2, b[2]), min(cy2, b[3])]
+        if b[2] > b[0] and b[3] > b[1]:
+            if formula_box_is_substantial(b, line) or formula_box_has_script_geometry(image, b, line):
+                candidates.append(b)
+            else:
+                rejected_formula_boxes.append(list(b))
 
-    if text_ocr_image is None:
-        text_ocr_image = build_text_ocr_image(image, formula_boxes)
+    candidates.sort(key=lambda b: (b[0], b[1]))
+    # Keep source-X tight so punctuation immediately before an equation does
+    # not get swallowed by FormulaNet. Superscripts/fractions need a little more
+    # Y room; FormulaRecognizer itself adds synthetic white padding afterwards.
+    formula_pad_y = max(2, min(5, int(round(line_h * 0.09))))
 
-    # Padding vùng cấm quanh công thức.
-    # Dùng line-height thay vì số pixel cố định để ổn hơn với ảnh độ phân giải khác nhau.
-    exclusion_pad = max(4, min(16, int(round(line_h * 0.12))))
-    formula_crop_pad = max(2, min(8, int(round(line_h * 0.05))))
+    # V12: trust a candidate as-is when FormulaNet already recognizes the whole
+    # crop cleanly. Structural refinement is only a rescue path for oversized
+    # detections that contain prose (e.g. formula + "và" + formula, or a long
+    # condition tail). This prevents refinement from trimming a meaningful
+    # leading ``x=`` from expressions such as ``x=1-sqrt(3)``.
+    refined_candidates = []
+    for candidate in candidates:
+        probe_box = expand_bbox(candidate, image.shape, pad_x=0, pad_y=formula_pad_y)
+        if cell_bbox is not None:
+            cx1, cy1, cx2, cy2 = map(int, cell_bbox)
+            probe_box = [
+                max(cx1, probe_box[0]), max(cy1, probe_box[1]),
+                min(cx2, probe_box[2]), min(cy2, probe_box[3]),
+            ]
+        probe_latex = recognize_formula_cached(
+            image=image,
+            bbox=probe_box,
+            formula_recognizer=formula_recognizer,
+            cache=formula_cache,
+            padding=0,
+        )
+        if formula_latex_is_plausible(probe_latex) and not _formula_output_suspicious(probe_latex):
+            refined_candidates.append(candidate)
+            print(f"  [FORMULA KEEP WHOLE] bbox={candidate} latex={probe_latex!r}")
+        else:
+            refined_candidates.extend(refine_formula_candidate_by_structure(image, line, candidate))
+    candidates = merge_formula_boxes_for_line(image, line, refined_candidates)
 
-    # Nếu không match được formula nào với line, VietOCR vẫn đọc trên ảnh đã mask.
-    # Đây là lớp bảo vệ cuối cùng nếu association geometry bị hụt.
-    if not fboxes:
-        if not has_ink(text_ocr_image, line):
+    # Validate formula candidates BEFORE cutting the text line. False formula
+    # detections are intentionally ignored so VietOCR sees the original pixels.
+    active = []
+    for fb in candidates:
+        formula_box = expand_bbox(
+            fb,
+            image.shape,
+            pad_x=0,
+            pad_y=formula_pad_y,
+        )
+        if cell_bbox is not None:
+            cx1, cy1, cx2, cy2 = map(int, cell_bbox)
+            formula_box = [
+                max(cx1, formula_box[0]),
+                max(cy1, formula_box[1]),
+                min(cx2, formula_box[2]),
+                min(cy2, formula_box[3]),
+            ]
+        latex = recognize_formula_cached(
+            image=image,
+            bbox=formula_box,
+            formula_recognizer=formula_recognizer,
+            cache=formula_cache,
+            padding=0,
+        )
+        if not formula_latex_is_plausible(latex):
+            if latex:
+                print(f"  [FORMULA->TEXT FALLBACK] bbox={formula_box} latex={latex!r}")
+            rejected_formula_boxes.append(list(fb))
+            continue
+        active.append((fb, formula_box, latex))
+
+    # No trustworthy formula: OCR the untouched physical line once. This is the
+    # key anti-regression path for ordinary text and tiny inline symbols.
+    if not active:
+        if not has_ink(image, line):
             return {
-                "coordinate": line,
-                "text": "",
-                "segments": [],
+                "coordinate": line, "text": "", "segments": [],
+                "rejected_formula_boxes": rejected_formula_boxes,
             }
-
-        text = ocr_reader.read_line(text_ocr_image, line)
+        text = ocr_reader.read_line(image, line)
         text = text.strip() if text else ""
         return {
             "coordinate": line,
@@ -522,84 +1380,63 @@ def read_mixed_line(
                 "coordinate": line,
                 "text": text,
             }] if text else []),
+            "rejected_formula_boxes": rejected_formula_boxes,
         }
 
     segments = []
     cursor_x = lx1
+    # Only a tiny safety gap is needed because fragment crop boundaries already
+    # stop before/after the formula. The old 12%-of-height exclusion deleted
+    # punctuation and list numbers next to equations.
+    exclusion_pad = max(1, min(3, int(round(line_h * 0.025))))
 
-    for fb in fboxes:
-        fx1, fy1, fx2, fy2 = map(int, fb)
+    def append_text_piece(text_box, *, boundary="both"):
+        if text_box[2] <= text_box[0]:
+            return
+        # Tighten only against visible ink, then OCR with SYNTHETIC whitespace.
+        # Never expand into the neighbouring source formula: that was the cause
+        # of both clipped punctuation and Transformer continuation hallucination.
+        tightened = tight_ink_bbox(image, text_box, pad_ratio=0.10)
+        if tightened[2] <= tightened[0] or tightened[3] <= tightened[1]:
+            return
+        if not should_ocr_text_fragment(image, tightened, line_h, min_ink_ratio=0.0025):
+            return
+        if hasattr(ocr_reader, "read_fragment"):
+            text = ocr_reader.read_fragment(image, tightened, boundary=boundary)
+        else:
+            text = ocr_reader.read_line(image, tightened)
+        text = text.strip() if text else ""
+        if not plausible_fragment_text(text, tightened, line_h, image=image):
+            if text:
+                print(f"  [DROP OCR FRAGMENT] bbox={tightened} -> {text!r}")
+            return
+        segments.append({
+            "type": "text",
+            "coordinate": list(tightened),
+            "text": text,
+        })
 
-        # Vùng formula bị cấm đối với VietOCR rộng hơn bbox detector một chút.
+    for raw_fb, formula_box, latex in active:
+        fx1, fy1, fx2, fy2 = map(int, raw_fb)
         forbidden_x1 = max(lx1, fx1 - exclusion_pad)
         forbidden_x2 = min(lx2, fx2 + exclusion_pad)
 
-        # 1) TEXT trước formula.
-        text_box = [cursor_x, ly1, max(cursor_x, forbidden_x1), ly2]
-        if (
-            text_box[2] - text_box[0] >= 8
-            and has_ink(text_ocr_image, text_box)
-        ):
-            text = ocr_reader.read_line(text_ocr_image, text_box)
-            text = text.strip() if text else ""
-            if text:
-                segments.append({
-                    "type": "text",
-                    "coordinate": text_box,
-                    "text": text,
-                })
-
-        # 2) FORMULA đọc trên ảnh gốc.
-        formula_box = expand_bbox(
-            [fx1, fy1, fx2, fy2],
-            image.shape,
-            pad_x=formula_crop_pad,
-            pad_y=formula_crop_pad,
-        )
-
-        # Nếu đang ở trong cell thì clamp lại vào cell.
-        if cell_bbox is not None:
-            cx1, cy1, cx2, cy2 = map(int, cell_bbox)
-            formula_box = [
-                max(cx1, formula_box[0]),
-                max(cy1, formula_box[1]),
-                min(cx2, formula_box[2]),
-                min(cy2, formula_box[3]),
-            ]
-
-        latex = recognize_formula_cached(
-            image=image,
-            bbox=formula_box,
-            formula_recognizer=formula_recognizer,
-            cache=formula_cache,
-            padding=2,
-        )
+        if forbidden_x1 > cursor_x:
+            append_text_piece(
+                [cursor_x, ly1, forbidden_x1, ly2],
+                boundary=("right" if cursor_x == lx1 else "both"),
+            )
 
         segments.append({
             "type": "formula",
             "coordinate": formula_box,
             "latex": latex,
         })
-
-        # Cursor nhảy qua TOÀN BỘ vùng cấm formula.
         cursor_x = max(cursor_x, forbidden_x2)
 
-    # 3) TEXT sau formula cuối.
-    tail_box = [cursor_x, ly1, lx2, ly2]
-    if (
-        tail_box[2] - tail_box[0] >= 8
-        and has_ink(text_ocr_image, tail_box)
-    ):
-        text = ocr_reader.read_line(text_ocr_image, tail_box)
-        text = text.strip() if text else ""
-        if text:
-            segments.append({
-                "type": "text",
-                "coordinate": tail_box,
-                "text": text,
-            })
+    if lx2 > cursor_x:
+        append_text_piece([cursor_x, ly1, lx2, ly2], boundary="left")
 
-    # Chuỗi debug/preview. Khi dựng DOCX nên dùng segments.
     parts = []
     for seg in segments:
         if seg["type"] == "text":
@@ -615,7 +1452,9 @@ def read_mixed_line(
         "coordinate": line,
         "text": " ".join(parts).strip(),
         "segments": segments,
+        "rejected_formula_boxes": rejected_formula_boxes,
     }
+
 
 
 def read_cell(
@@ -645,7 +1484,8 @@ def read_cell(
         ocr_bbox = cell_bbox
 
     # Tách dòng trên ảnh dành cho text để fraction/superscript không tạo line giả.
-    split_image = text_ocr_image if text_ocr_image is not None else image
+    # V9: never split a table cell on the globally masked image.
+    split_image = image
     lines = splitter.split_block(split_image, ocr_bbox) or [ocr_bbox]
     lines = [
         [int(v) for v in line]
@@ -656,6 +1496,7 @@ def read_cell(
         lines,
         formula_boxes,
         region_bbox=cell_bbox,
+        text_image=split_image,
     )
     line_results = []
 
@@ -692,7 +1533,7 @@ def read_cell(
                 formula_recognizer=formula_recognizer,
                 formula_boxes=line_formula_boxes,
                 cell_bbox=cell_bbox,
-                text_ocr_image=text_ocr_image,
+                text_ocr_image=image,
                 formula_cache=formula_cache,
             )
         if result["text"] or result["segments"]:
@@ -719,7 +1560,9 @@ def read_cell(
             cache=formula_cache,
             padding=2,
         )
-        if not latex:
+        if not formula_latex_is_plausible(latex):
+            if latex:
+                print(f"  [DROP INVALID CELL FORMULA] bbox={formula_box} latex={latex!r}")
             continue
 
         line_results.append({
@@ -1006,15 +1849,21 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                          layout_preprocessor=None, document_preprocessor=None):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"  [PIPELINE PATCH] {PIPELINE_PATCH_VERSION}")
 
     # Decode once and respect EXIF orientation (important for phone photos).
     source_image = load_image_oriented(image_path)
     source_h, source_w = source_image.shape[:2]
+    ocr_mode = "ai_api" if bool(getattr(getattr(ocr_reader, "ai_config", None), "enabled", False)) else "vietocr"
     print(f"  [IMAGE] source={source_w}x{source_h}")
+    print(f"  [TEXT OCR ENGINE] {ocr_mode}")
 
     # New unified preprocessing: the SAME corrected image is used by layout,
     # VietOCR, formula OCR, table OCR and DOCX reconstruction.
     preprocess_debug = {
+        "pipeline_patch": PIPELINE_PATCH_VERSION,
+        "splitter_patch": getattr(splitter, "PATCH_VERSION", "unknown"),
+        "text_ocr_engine": ocr_mode,
         "enabled": False,
         "mode": "off",
         "steps": [],
@@ -1080,6 +1929,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             cols=LAYOUT_TILE_COLS,
             overlap=LAYOUT_TILE_OVERLAP,
             save_debug_tiles=LAYOUT_SAVE_DEBUG_TILES,
+            adaptive=LAYOUT_ADAPTIVE_TILES,
         )
     else:
         output = model.predict(
@@ -1110,6 +1960,12 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                     "cls_id": int(cls_id) if cls_id is not None else 0,
                     "detect_source": "full",
                 })
+
+    raw_layout_boxes, raw_invalid = sanitize_boxes(raw_layout_boxes, layout_input.shape)
+    (output_dir / "layout_boxes_raw.json").write_text(
+        json.dumps(raw_layout_boxes, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_layout_diagnostics(layout_input, raw_layout_boxes, output_dir / "02_layout_raw.png")
+    cv2.imwrite(str(output_dir / "01_preprocessed.png"), image)
 
     # raw_layout_boxes hiện ở hệ tọa độ layout_input.
     # Map về hệ tọa độ WORKING IMAGE (ảnh đã perspective/rotation/tone correction).
@@ -1142,60 +1998,44 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     )
     layout_boxes = force_effective_labels(layout_boxes)
 
-    # Multi-scale V3: full page là base, tile chỉ dùng để RECOVER vùng bị miss.
-    # Không union toàn bộ tile detections nữa vì đó là nguồn chính gây overlap.
-    before_recovery = len(layout_boxes)
-    layout_boxes, recovery_removed = merge_multiscale_recovery(layout_boxes)
+    layout_boxes, cleanup = refine_layout(layout_boxes, image.shape)
+    cleanup["invalid_raw"] = raw_invalid
+    print(f"  [LAYOUT REFINE] {cleanup['raw_count']} -> {cleanup['refined_count']} boxes")
+    for filename, payload in (
+        ("layout_refinement_report.json", cleanup),
+        ("multiscale_recovery_removed.json", cleanup["tile_removed"]),
+        ("layout_overlap_removed.json", cleanup["overlap_removed"]),
+        ("layout_boxes_clean.json", layout_boxes),
+    ):
+        (output_dir / filename).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_layout_diagnostics(image, layout_boxes, output_dir / "03_layout_refined.png")
 
-    print(
-        f"  [MULTISCALE RECOVERY MERGE] before={before_recovery} "
-        f"after={len(layout_boxes)} removed={len(recovery_removed)}"
-    )
+    formula_boxes = filter_formula_detections(layout_boxes, image.shape)
+    print(f"  [FORMULA ROUTER] usable={len(formula_boxes)}")
 
-    with open(output_dir / "multiscale_recovery_removed.json", "w", encoding="utf-8") as f:
-        json.dump(recovery_removed, f, ensure_ascii=False, indent=2)
-
-    # Cleanup nhẹ lần 2: chỉ loại duplicate gần như chắc chắn.
-    before_cleanup = len(layout_boxes)
-    layout_boxes, overlap_removed = resolve_layout_overlaps(layout_boxes)
-    layout_boxes = force_effective_labels(layout_boxes)
-
-    print(
-        f"  [LAYOUT CLEANUP V3] before={before_cleanup} "
-        f"after={len(layout_boxes)} removed={len(overlap_removed)}"
-    )
-
-    with open(output_dir / "layout_overlap_removed.json", "w", encoding="utf-8") as f:
-        json.dump(overlap_removed, f, ensure_ascii=False, indent=2)
-
-    with open(output_dir / "layout_boxes_clean.json", "w", encoding="utf-8") as f:
-        json.dump(layout_boxes, f, ensure_ascii=False, indent=2)
-
-    formula_boxes = [
-        b["coordinate"]
-        for b in layout_boxes
-        if effective_label(b) == "formula"
-    ]
-
-    # Ảnh riêng cho VietOCR: toàn bộ formula đã được xóa trắng.
-    # FormulaRecognizer vẫn sử dụng `image` gốc.
+    # Ảnh debug formula-mask nhẹ. V9 KHÔNG dùng mask toàn trang này làm nguồn
+    # OCR chính; text OCR đọc từ ảnh working gốc và chỉ tách quanh formula đã
+    # được FormulaNet xác nhận.
     text_ocr_image = build_text_ocr_image(
         image,
         formula_boxes,
-        pad_ratio=0.12,
-        min_pad=4,
-        max_pad=18,
+        pad_ratio=0.02,
+        min_pad=1,
+        max_pad=3,
     )
 
-    # Debug cực hữu ích: đây chính xác là thứ VietOCR được phép nhìn thấy.
+    # Debug để quan sát vị trí formula detector; không phải nguồn OCR chính ở V9.
     cv2.imwrite(str(output_dir / "text_ocr_masked.jpg"), text_ocr_image)
 
     final_boxes, table_regions = [], []
+    visual_owned_lines = []
+    merged_row_repairs = []
     deferred_formula_regions = []
     formula_ocr_cache = {}
     captured_formula_boxes = []
+    formula_text_fallback_boxes = []
 
-    for box in layout_boxes:
+    for region_index, box in enumerate(layout_boxes, 1):
         original_label = box.get("label", "")
         label = effective_label(box)
         box["normalized_label"] = label
@@ -1217,29 +2057,48 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             # làm TextLineSplitter sinh line giả.
             # Title không chứa formula trong đa số tài liệu và là nội dung bắt buộc.
             # Split trực tiếp ảnh gốc để tránh title bị ảnh mask/processing tác động.
-            split_source = (
-                image
-                if label in {"doc_title", "paragraph_title"}
-                else text_ocr_image
-            )
+            # V9: split every text block on the untouched working image.
+            # Global formula masking was deleting neighbouring punctuation/text
+            # and creating artificial blank bands that became OCR hallucinations.
+            split_source = image
 
             lines = splitter.split_block(split_source, coords) or [coords]
             lines = [[int(v) for v in line] for line in lines]
+            # Only text-only regions: keep the established mixed math/table
+            # routing unchanged. Use a second pass for suspiciously tall rows.
+            if not any(bbox_center_inside(fb, coords) or overlap_ratio(coords, fb) > .05 for fb in formula_boxes):
+                lines, repairs = repair_merged_text_lines(image, lines)
+                merged_row_repairs.extend({"region_id":region_index,"parent_bbox":list(coords),**r} for r in repairs)
+            # Images (including seals) own their pixels; suppress only a line
+            # that is nearly fully inside an image, never merely intersects it.
+            safe_lines = []
+            for line in lines:
+                owner = conflicting_visual_owner(line, layout_boxes)
+                if owner is None:
+                    safe_lines.append(line)
+                else:
+                    visual_owned_lines.append({"bbox":line,"visual_bbox":owner["coordinate"],"reason":"text_owned_by_visual"})
+            lines = safe_lines
 
             print(
                 f"  [TEXT BLOCK] label={label} raw={original_label!r} "
                 f"bbox={coords} lines={len(lines)} source={box.get('detect_source')!r}"
             )
 
+            # Every overlapping parent text block must see the same formula set.
+            # V7 removed formulas globally after the first block captured them,
+            # causing later overlapping blocks to be OCR'ed as plain text and
+            # hallucinate around masked holes. Final line de-duplication is the
+            # correct place to remove duplicates.
             available_formulas = [
                 fb for fb in formula_boxes
                 if bbox_center_inside(fb, coords)
-                and not any(same_formula_region(fb, cb) for cb in captured_formula_boxes)
             ]
             formula_groups, unassigned_formulas = assign_formula_boxes_to_lines(
                 lines,
                 available_formulas,
                 region_bbox=coords,
+                text_image=image,
             )
 
             # AI token economy: batch các line thuần text của cùng block.
@@ -1249,11 +2108,11 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             if ai_enabled and hasattr(ocr_reader, "read_lines"):
                 plain_indices = [
                     idx for idx, group in enumerate(formula_groups)
-                    if not group and has_ink(text_ocr_image, lines[idx], threshold=0.003)
+                    if not group and has_ink(image, lines[idx], threshold=0.003)
                 ]
                 if plain_indices:
                     values = ocr_reader.read_lines(
-                        text_ocr_image,
+                        image,
                         [lines[idx] for idx in plain_indices],
                     )
                     prefetched_plain = {
@@ -1281,7 +2140,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                         ocr_reader=ocr_reader,
                         formula_recognizer=formula_recognizer,
                         formula_boxes=line_formula_boxes,
-                        text_ocr_image=text_ocr_image,
+                        text_ocr_image=image,
                         formula_cache=formula_ocr_cache,
                     )
 
@@ -1291,9 +2150,9 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                     label in {"doc_title", "paragraph_title"}
                     and not mixed.get("text")
                     and not mixed.get("segments")
-                    and has_ink(text_ocr_image, line)
+                    and has_ink(image, line)
                 ):
-                    fallback_text = ocr_reader.read_line(text_ocr_image, line)
+                    fallback_text = ocr_reader.read_line(image, line)
                     fallback_text = fallback_text.strip() if fallback_text else ""
 
                     if fallback_text:
@@ -1324,10 +2183,15 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                     **box,
                     "normalized_label": line_label,
                     "sub_label": f"{line_label}_line_{i}",
+                    "region_id": region_index,
+                    "parent_bbox": list(coords),
                     "coordinate": line,
                     "text": mixed["text"],
                     "segments": mixed["segments"],
                 })
+
+                for rejected_fb in mixed.get("rejected_formula_boxes", []):
+                    formula_text_fallback_boxes.append(list(rejected_fb))
 
                 for seg in mixed.get("segments", []):
                     if seg.get("type") == "formula" and seg.get("coordinate"):
@@ -1346,7 +2210,10 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                     cache=formula_ocr_cache,
                     padding=2,
                 )
-                if not latex:
+                if not formula_latex_is_plausible(latex):
+                    if latex:
+                        print(f"  [DROP INVALID FORMULA-ONLY] bbox={formula_box} latex={latex!r}")
+                    formula_text_fallback_boxes.append(list(fb))
                     continue
 
                 print(f"  [FORMULA-ONLY IN {label.upper()}] {latex}")
@@ -1403,7 +2270,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                 splitter, ocr_reader, formula_recognizer,
                 text_boxes=text_boxes,
                 formula_boxes=formula_boxes,
-                text_ocr_image=text_ocr_image,
+                text_ocr_image=image,
                 formula_cache=formula_ocr_cache,
             )
             print_table(structure, i)
@@ -1411,6 +2278,8 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
 
             for cell in structure.get("cells", []):
                 for line_result in cell.get("lines", []):
+                    for rejected_fb in line_result.get("rejected_formula_boxes", []):
+                        formula_text_fallback_boxes.append(list(rejected_fb))
                     for seg in line_result.get("segments", []):
                         if seg.get("type") == "formula" and seg.get("coordinate"):
                             captured_formula_boxes.append(seg["coordinate"])
@@ -1421,16 +2290,19 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             )
         except Exception as e:
             print(f"  ⚠ TABLE {i}: {e}")
-            final_boxes.append({**table, "table": None, "error": str(e)})
+            final_boxes.append({**table, "label": "image", "normalized_label": "image", "table": None, "error": str(e), "fallback": "table_image"})
 
     # Formula độc lập/display formula: chỉ thêm nếu chưa được text/table bắt.
     for box in deferred_formula_regions:
         coords = box["coordinate"]
-        if any(same_formula_region(coords, cb) for cb in captured_formula_boxes):
+        if any(same_formula_region(coords, cb) for cb in captured_formula_boxes) or formula_region_is_captured(coords, captured_formula_boxes):
             print("  [FORMULA EMBEDDED] already captured by mixed-line/table")
             continue
+        if any(same_formula_region(coords, rb, iou_threshold=0.30) for rb in formula_text_fallback_boxes):
+            print("  [FORMULA SKIP] candidate was intentionally routed back to text OCR")
+            continue
 
-        formula_box = expand_bbox(coords, image.shape, pad_x=3, pad_y=3)
+        formula_box = expand_bbox(coords, image.shape, pad_x=2, pad_y=2)
         latex = recognize_formula_cached(
             image=image,
             bbox=formula_box,
@@ -1438,19 +2310,36 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             cache=formula_ocr_cache,
             padding=3,
         )
+        if not formula_latex_is_plausible(latex):
+            if latex:
+                print(f"  [DROP INVALID STANDALONE FORMULA] bbox={formula_box} latex={latex!r}")
+            continue
         print(f"  [FORMULA STANDALONE] {latex}")
         final_boxes.append({
             **box,
             "coordinate": coords,
             "latex": latex,
-            "segments": ([{
+            "segments": [{
                 "type": "formula",
                 "coordinate": formula_box,
                 "latex": latex,
-            }] if latex else []),
+            }],
         })
-        if latex:
-            captured_formula_boxes.append(formula_box)
+        captured_formula_boxes.append(formula_box)
+
+    # V13: recover line-shaped residual ink without inspecting document words.
+    recovery_report = {}
+    recovered_lines = recover_unassigned_text_lines(
+        image, final_boxes, ocr_reader, layout_boxes, report=recovery_report)
+    (output_dir / "residual_recovery_report.json").write_text(
+        json.dumps(recovery_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (output_dir / "merged_row_repairs.json").write_text(
+        json.dumps(merged_row_repairs, ensure_ascii=False, indent=2), encoding="utf-8")
+    (output_dir / "visual_owned_lines.json").write_text(
+        json.dumps(visual_owned_lines, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"  [RESIDUAL RECOVERY] accepted={len(recovered_lines)}")
+    if recovered_lines:
+        final_boxes.extend(recovered_lines)
 
     # Lớp cleanup cuối sau TextLineSplitter/VietOCR.
     # Loại các OCR line trùng sinh ra từ 2 parent bbox multi-scale khác nhau.
@@ -1469,8 +2358,13 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     save_full_text_report(final_boxes, output_dir / "result_full.txt")
 
     with open(output_dir / "result_split.json", "w", encoding="utf-8") as f:
-        json.dump({"input_path": str(image_path), "boxes": final_boxes}, f,
-                  ensure_ascii=False, indent=4)
+        json.dump({
+            "pipeline_patch": PIPELINE_PATCH_VERSION,
+            "splitter_patch": getattr(splitter, "PATCH_VERSION", "unknown"),
+            "text_ocr_engine": ocr_mode,
+            "input_path": str(image_path),
+            "boxes": final_boxes,
+        }, f, ensure_ascii=False, indent=4)
 
     # Sanity check trước khi dựng Word.
     doc_title_lines = [
@@ -1499,6 +2393,11 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         output_path=docx_path,
         layout_debug_path=output_dir / "document_layout.json",
     )
+    (output_dir / "document_structure.json").write_text(
+        json.dumps(rebuilder.structure_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    order_boxes = [{"coordinate":item.bbox,"normalized_label":item.kind}
+                   for item in rebuilder.render_order]
+    write_layout_diagnostics(image, order_boxes, output_dir / "04_reading_order.png", numbered=True)
     print(f"  [DOCX] {docx_path}")
 
 

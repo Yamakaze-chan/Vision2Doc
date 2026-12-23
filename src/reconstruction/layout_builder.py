@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 import json
+from src.core.layout_cleanup import effective_label
 
 
 BBox = list[float]
@@ -107,6 +108,7 @@ class DocumentLayout:
     width_px: int
     height_px: int
     items: list[LayoutItem] = field(default_factory=list)
+    visual_ownership: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         result = []
@@ -124,6 +126,7 @@ class DocumentLayout:
                         "label": b.label,
                         "text": b.text,
                         "latex": b.latex,
+                        "region_id": b.source.get("region_id"),
                     }
                     for b in item.line.blocks
                 ]
@@ -133,6 +136,7 @@ class DocumentLayout:
             "width_px": self.width_px,
             "height_px": self.height_px,
             "items": result,
+            "visual_ownership": self.visual_ownership,
         }
 
     def save_debug_json(self, path: str) -> None:
@@ -152,6 +156,7 @@ class CoordinateLayoutBuilder:
     def __init__(self, config: Optional[LayoutConfig] = None):
         self.cfg = config or LayoutConfig()
         self._image_width = 1.0
+        self._image_height = 1.0
 
     def build(
         self,
@@ -160,12 +165,14 @@ class CoordinateLayoutBuilder:
         image_height: int,
     ) -> DocumentLayout:
         self._image_width = max(1.0, float(image_width))
+        self._image_height = max(1.0, float(image_height))
 
         valid_boxes = [
             b for b in boxes
             if self._valid_bbox(b.get("coordinate"))
         ]
 
+        valid_boxes, visual_ownership = self._resolve_overlapping_captions(valid_boxes)
         table_boxes = [b for b in valid_boxes if b.get("table")]
         table_regions = [self._bbox(b) for b in table_boxes]
 
@@ -219,6 +226,11 @@ class CoordinateLayoutBuilder:
 
         lines = list(source_lines)
         lines.extend(self._group_into_lines(loose_blocks))
+
+        # V7: if PP-DocLayout splits one physical body line into two adjacent
+        # source blocks, join the fragments before line-level de-duplication.
+        # This is intentionally conservative and never bridges wide columns.
+        lines = self._merge_adjacent_source_lines(lines)
         lines = self._deduplicate_layout_lines(lines)
 
         for line in lines:
@@ -238,7 +250,40 @@ class CoordinateLayoutBuilder:
                 previous_bottom if previous_bottom is not None else item.bbox[3],
             )
 
-        return DocumentLayout(image_width, image_height, items)
+        return DocumentLayout(image_width, image_height, items, visual_ownership)
+
+    def _resolve_overlapping_captions(self, boxes):
+        """A partly overlapping, picture-owned caption must not appear twice.
+
+        Only claim caption-like labels already substantially inside a visual.
+        Extend the crop to the full caption instead of cropping away the
+        signature or rendering its visible name twice. Separate captions stay
+        editable. Do not mutate detector/OCR data in result_split.json.
+        """
+        boxes = [dict(b) for b in boxes]
+        visuals = [b for b in boxes if self._is_standalone_visual(b)]
+        removed = set()
+        decisions=[]
+        for b in boxes:
+            if self._label(b) not in {"figure_title","vision_title"} or not b.get("text"):
+                continue
+            a=self._bbox(b)
+            aw=max(1.,a[2]-a[0]);ah=max(1.,a[3]-a[1])
+            for v in visuals:
+                q=self._bbox(v)
+                inter_x=max(0.,min(a[2],q[2])-max(a[0],q[0]))
+                inter_y=max(0.,min(a[3],q[3])-max(a[1],q[1]))
+                if (inter_x/aw>=.93 and inter_y/ah>=.55
+                    and a[1]>=q[1]+.60*(q[3]-q[1])
+                    and a[3]<=q[3]+.65*ah):
+                    old=list(q)
+                    v["coordinate"]=[min(a[0],q[0]),min(a[1],q[1]),max(a[2],q[2]),max(a[3],q[3])]
+                    removed.add(id(b))
+                    decisions.append({"reason":"caption_already_in_visual","caption_bbox":a,
+                                      "old_visual_bbox":old,"new_visual_bbox":v["coordinate"],
+                                      "text":b["text"]})
+                    break
+        return [b for b in boxes if id(b) not in removed],decisions
 
     def _box_to_inline_blocks(self, box: dict[str, Any]) -> list[InlineBlock]:
         bbox = self._bbox(box)
@@ -255,15 +300,17 @@ class CoordinateLayoutBuilder:
                 stype = str(seg.get("type") or "text").lower()
 
                 if stype == "formula":
-                    result.append(
-                        InlineBlock(
-                            kind="formula",
-                            bbox=self._normalize_bbox(sb),
-                            label="formula",
-                            latex=str(seg.get("latex") or ""),
-                            source=box,
+                    latex = str(seg.get("latex") or "").strip()
+                    if latex:
+                        result.append(
+                            InlineBlock(
+                                kind="formula",
+                                bbox=self._normalize_bbox(sb),
+                                label="formula",
+                                latex=latex,
+                                source=box,
+                            )
                         )
-                    )
                 else:
                     text = str(seg.get("text") or "").strip()
                     if text:
@@ -281,12 +328,15 @@ class CoordinateLayoutBuilder:
                 return result
 
         if box.get("latex") is not None or label == "formula":
+            latex = str(box.get("latex") or "").strip()
+            if not latex:
+                return []
             return [
                 InlineBlock(
                     kind="formula",
                     bbox=bbox,
                     label="formula",
-                    latex=str(box.get("latex") or ""),
+                    latex=latex,
                     source=box,
                 )
             ]
@@ -473,6 +523,78 @@ class CoordinateLayoutBuilder:
 
         return False
 
+    def _merge_adjacent_source_lines(self, lines: list[LayoutLine]) -> list[LayoutLine]:
+        """Merge complementary fragments of the same physical row.
+
+        ``preserve_source_lines`` prevents accidental global regrouping, but a
+        detector can still return the left and right halves of one sentence as
+        two source boxes. Merge only when the fragments are horizontally close,
+        strongly aligned in Y, and clearly not two distant columns.
+        """
+        if len(lines) <= 1:
+            return lines
+
+        ordered = sorted(lines, key=lambda line: (line.center_y, line.x1))
+        merged: list[LayoutLine] = []
+
+        for candidate in ordered:
+            best_idx = None
+            best_gap = float("inf")
+
+            for i, existing in enumerate(merged):
+                a, b = existing.bbox, candidate.bbox
+                a_ids={blk.source.get("region_id") for blk in existing.blocks if blk.source.get("region_id") is not None}
+                b_ids={blk.source.get("region_id") for blk in candidate.blocks if blk.source.get("region_id") is not None}
+                if a_ids & b_ids:
+                    # The splitter already assigned separate physical rows.
+                    continue
+                ah = max(1.0, a[3] - a[1])
+                bh = max(1.0, b[3] - b[1])
+                max_h = max(ah, bh)
+                min_h = min(ah, bh)
+                if max_h / min_h > 1.8:
+                    continue
+
+                v = self._vertical_overlap_min(a, b)
+                center_dy = abs(existing.center_y - candidate.center_y) / max_h
+                if v < 0.62 and center_dy > 0.28:
+                    continue
+
+                # Only merge non-overlapping complements. Overlapping rows are
+                # handled by de-duplication instead of concatenating OCR twice.
+                if candidate.bbox[0] >= existing.bbox[2]:
+                    gap = candidate.bbox[0] - existing.bbox[2]
+                elif existing.bbox[0] >= candidate.bbox[2]:
+                    gap = existing.bbox[0] - candidate.bbox[2]
+                else:
+                    continue
+
+                max_gap = max(2.2 * max_h, self._image_width * 0.018)
+                if gap > max_gap:
+                    continue
+
+                # Explicit wide-column guard.
+                acx = (a[0] + a[2]) / 2.0
+                bcx = (b[0] + b[2]) / 2.0
+                if abs(acx - bcx) > self._image_width * 0.30 and gap > max_h:
+                    continue
+
+                if gap < best_gap:
+                    best_gap = gap
+                    best_idx = i
+
+            if best_idx is None:
+                merged.append(candidate)
+                continue
+
+            target = merged[best_idx]
+            target.blocks.extend(candidate.blocks)
+            target.blocks.sort(key=lambda block: block.x1)
+            target.bbox = self._union_bbox([block.bbox for block in target.blocks])
+
+        merged.sort(key=lambda line: (line.center_y, line.x1))
+        return merged
+
     def _deduplicate_layout_lines(
         self,
         lines: list[LayoutLine],
@@ -617,11 +739,7 @@ class CoordinateLayoutBuilder:
 
     @staticmethod
     def _label(box: dict[str, Any]) -> str:
-        return str(
-            box.get("normalized_label")
-            or box.get("label")
-            or ""
-        ).lower()
+        return effective_label(box)
 
     @classmethod
     def _bbox(cls, box: dict[str, Any]) -> BBox:

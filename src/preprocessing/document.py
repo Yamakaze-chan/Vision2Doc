@@ -146,63 +146,156 @@ def _angles_reasonable(pts: np.ndarray) -> bool:
     return True
 
 
-def detect_document_quad(
+@dataclass
+class PageBoundary:
+    points: list[list[float]] | None = None
+    confidence: float = 0.0
+    edge_support: float = 0.0
+    should_warp: bool = False
+    crop_only: bool = False
+    source: str = "none"
+    reason: str = "no_reliable_boundary"
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def detect_document_quad_detailed(
     image: np.ndarray,
     min_area_ratio: float = 0.28,
     max_area_ratio: float = 0.995,
-) -> list[list[float]] | None:
-    """Conservative page-boundary detector.
+) -> PageBoundary:
+    """Visible page boundary, not an extrapolation beyond the photograph.
 
-    It deliberately returns None when confidence is weak; bad perspective warps are
-    much more harmful to OCR than skipping the correction.
+    Prefer supported edges and agreement with a bright-paper mask. For a page
+    clipped by the camera frame use a conservative visible-page crop; its true
+    four corners cannot be reconstructed reliably.
     """
     if image is None or image.size == 0:
-        return None
-
+        return PageBoundary()
     h, w = image.shape[:2]
     scale = min(1.0, 1200.0 / max(h, w))
-    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else image.copy()
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else image
     sh, sw = small.shape[:2]
-
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(gray, 50, 150)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
-    edges = cv2.dilate(edges, None, iterations=1)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 35, 105)
+    edge_near = cv2.dilate(edges, np.ones((7, 7), np.uint8))
+    close = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+    close = cv2.dilate(close, None, iterations=1)
 
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    page_area = float(sw * sh)
-    candidates: list[tuple[float, np.ndarray]] = []
+    candidates = []
+    paper_masks = []
+    # A contour at the image boundary is open in Canny. Threshold masks
+    # provide an independent way to recover that visible page polygon.
+    sat = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 1]
+    kernel_side = max(7, int(round(min(sh, sw) * .03)) | 1)
+    kernel = np.ones((kernel_side, kernel_side), np.uint8)
+    for name, channel in (("paper_luminance", gray), ("paper_chroma", 255 - sat)):
+        _, mask = cv2.threshold(cv2.GaussianBlur(channel, (9, 9), 0), 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            filled = np.zeros_like(mask)
+            cv2.drawContours(filled, [largest], -1, 255, -1)
+            paper_masks.append((name, filled))
+            candidates.append((name, cv2.convexHull(largest)))
 
-    for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:30]:
-        area = float(cv2.contourArea(cnt))
-        ratio = area / max(1.0, page_area)
-        if ratio < min_area_ratio or ratio > max_area_ratio:
-            continue
-        peri = cv2.arcLength(cnt, True)
-        approx = cv2.approxPolyDP(cnt, 0.018 * peri, True)
-        if len(approx) != 4 or not cv2.isContourConvex(approx):
-            continue
-        pts = approx.reshape(4, 2).astype(np.float32)
-        if not _angles_reasonable(pts):
-            continue
-        q_w, q_h = _quad_size(pts)
-        if q_w < sw * 0.35 or q_h < sh * 0.35:
-            continue
-        # Prefer larger quads and quads whose bounding box is page-like.
-        x, y, bw, bh = cv2.boundingRect(approx)
-        rectangularity = area / max(1.0, float(bw * bh))
-        score = ratio * (0.75 + 0.25 * rectangularity)
-        candidates.append((score, pts))
+    contours, _ = cv2.findContours(close, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    candidates.extend(("edges", cv2.convexHull(c)) for c in sorted(contours, key=cv2.contourArea, reverse=True)[:30])
 
-    if not candidates:
-        return None
+    best = None
+    for source, contour in candidates:
+        perimeter = cv2.arcLength(contour, True)
+        for epsilon in (.012, .018, .027):
+            approx = cv2.approxPolyDP(contour, epsilon * perimeter, True)
+            if len(approx) != 4 or not cv2.isContourConvex(approx):
+                continue
+            pts = _order_points(approx.reshape(4, 2))
+            if len(np.unique(pts, axis=0)) != 4 or not _angles_reasonable(pts):
+                continue
+            ratio = cv2.contourArea(pts) / float(sw * sh)
+            if not min_area_ratio <= ratio <= max_area_ratio:
+                continue
+            qw, qh = _quad_size(pts)
+            if qw < sw * .35 or qh < sh * .35:
+                continue
 
-    _, pts = max(candidates, key=lambda x: x[0])
-    if scale < 1:
-        pts = pts / scale
-    return [[float(x), float(y)] for x, y in _order_points(pts)]
+            support = []
+            clipped_sides = 0
+            margin = max(2, int(round(min(sw, sh) * .008)))
+            for start, end in zip(pts, np.roll(pts, -1, axis=0)):
+                samples = np.linspace(start, end, 80)
+                xs = np.clip(np.rint(samples[:, 0]).astype(int), 0, sw - 1)
+                ys = np.clip(np.rint(samples[:, 1]).astype(int), 0, sh - 1)
+                on_frame = (xs <= margin) | (xs >= sw - 1 - margin) | (ys <= margin) | (ys >= sh - 1 - margin)
+                valid = ~on_frame
+                if np.mean(on_frame) > .7:
+                    clipped_sides += 1
+                if np.count_nonzero(valid) >= 12:
+                    support.append(float(np.mean(edge_near[ys[valid], xs[valid]] > 0)))
+            edge_support = float(np.mean(support)) if support else 0.0
+
+            polygon = np.zeros((sh, sw), np.uint8)
+            cv2.fillConvexPoly(polygon, np.rint(pts).astype(np.int32), 255)
+            agreement = []
+            for _, mask in paper_masks:
+                union = np.count_nonzero((polygon > 0) | (mask > 0))
+                agreement.append(np.count_nonzero((polygon > 0) & (mask > 0)) / max(1, union))
+            consensus = sum(v >= .88 for v in agreement)
+            # Do not treat a uniformly bright room or arbitrary text block as
+            # a page. A clipped crop needs two well-supported visible edges
+            # or independent masks agreeing plus visible edge evidence.
+            if clipped_sides:
+                if len(support) < 2 or (edge_support < .36 and not (consensus >= 2 and edge_support >= .15)):
+                    continue
+            elif edge_support < .42 and not (consensus >= 2 and edge_support >= .22):
+                continue
+
+            score = .48 * edge_support + .32 * ratio + .20 * max(agreement or [0.0])
+            if best is None or score > best[0]:
+                best = (score, pts, edge_support, clipped_sides, ratio, source)
+    if best is None:
+        return PageBoundary()
+    score, pts, edge_support, clipped, ratio, source = best
+    # Avoid resampling scans already aligned to the frame.
+    target = np.float32([[0, 0], [sw-1, 0], [sw-1, sh-1], [0, sh-1]])
+    near_frame = bool(np.max(np.linalg.norm(pts - target, axis=1)) < .035 * min(sw, sh))
+    crop_only = bool(clipped and not near_frame)
+    reason = "already_rectified" if near_frame else ("visible_page_clipped" if crop_only else "supported_quad")
+    return PageBoundary(
+        points=(pts / scale).astype(float).tolist(),
+        confidence=float(min(1, score)),
+        edge_support=edge_support,
+        should_warp=not near_frame and not crop_only,
+        crop_only=crop_only,
+        source=source,
+        reason=reason,
+    )
+
+
+def detect_document_quad(image: np.ndarray, min_area_ratio: float = .28, max_area_ratio: float = .995):
+    """Compatibility helper for the existing GUI four-corner preview."""
+    result = detect_document_quad_detailed(image, min_area_ratio, max_area_ratio)
+    return result.points
+
+
+def crop_visible_page(image: np.ndarray, points: list[list[float]]) -> np.ndarray:
+    """Remove only well-supported exterior pixels; never invent missing page."""
+    h, w = image.shape[:2]
+    pts = np.rint(points).astype(np.int32)
+    pts[:, 0] = np.clip(pts[:, 0], 0, w-1)
+    pts[:, 1] = np.clip(pts[:, 1], 0, h-1)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(mask, pts, 255)
+    # Small safety margin avoids cutting characters at the crop edge.
+    pad = max(2, int(round(min(h, w) * .006)))
+    mask = cv2.dilate(mask, np.ones((2*pad+1, 2*pad+1), np.uint8))
+    x, y, bw, bh = cv2.boundingRect(mask)
+    output = image.copy()
+    output[mask == 0] = 255
+    return output[y:y+bh, x:x+bw].copy()
 
 
 def rotate_quarter(image: np.ndarray, quarter_turn: int) -> np.ndarray:
@@ -318,6 +411,7 @@ class DocumentPreprocessor:
 
         perspective_mode = cfg.perspective_mode
         points = None
+        boundary = None
         if perspective_mode == "manual" and cfg.perspective_points and len(cfg.perspective_points) == 4:
             points = cfg.perspective_points
             # GUI stores manual corners normalized (0..1), so the same points
@@ -332,16 +426,22 @@ class DocumentPreprocessor:
             except Exception:
                 pass
         elif perspective_mode == "auto" or (cfg.mode == "auto" and perspective_mode != "off"):
-            points = detect_document_quad(
+            boundary = detect_document_quad_detailed(
                 result,
                 min_area_ratio=cfg.auto_perspective_min_area_ratio,
                 max_area_ratio=cfg.auto_perspective_max_area_ratio,
             )
+            info["perspective_detection"] = boundary.to_dict()
+            points = boundary.points
         if points is not None:
             try:
-                result = warp_document(result, points)
                 info["perspective_points"] = points
-                info["steps"].append(f"perspective_{perspective_mode}")
+                if boundary is not None and boundary.crop_only:
+                    result = crop_visible_page(result, points)
+                    info["steps"].append("perspective_visible_crop")
+                elif boundary is None or boundary.should_warp:
+                    result = warp_document(result, points)
+                    info["steps"].append(f"perspective_{perspective_mode}")
             except Exception as exc:
                 info["perspective_error"] = str(exc)
 

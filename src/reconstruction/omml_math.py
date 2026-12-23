@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 """
-LaTeX -> OMML helpers for Microsoft Word.
+LaTeX -> native Word OMML helpers.
 
-Preferred conversion path
--------------------------
-1. latex2mathml converts LaTeX to MathML.
-2. Microsoft Office's MML2OMML.XSL converts MathML to native Word OMML.
+The default backend is fully self-contained and writes OMML XML directly through
+python-docx/lxml. Microsoft Word, Microsoft Office and MML2OMML.XSL are therefore
+NOT required on the machine that runs Vision2Doc/ImageToWord.
 
-If either dependency is unavailable, a built-in lightweight parser is used as a
-safe fallback so document generation never fails only because formula conversion
-is unavailable.
+The old latex2mathml + MML2OMML.XSL route is kept only as an explicit opt-in
+compatibility backend (IMGTOWORD_OMML_BACKEND=office).
 """
 
 import os
@@ -54,7 +52,12 @@ COMMAND_MAP = {
     r"\equiv": "≡",
     r"\infty": "∞",
     r"\therefore": "∴",
+    r"\ctherefore": "∴",
     r"\because": "∵",
+    r"\colon": ":",
+    r"\ldots": "…",
+    r"\cdots": "⋯",
+    r"\degree": "°",
     r"\mid": "|",
     r"\angle": "∠",
     r"\perp": "⊥",
@@ -101,10 +104,14 @@ SPACE_COMMANDS = {
     r"\,", r"\;", r"\:", r"\quad", r"\qquad", r"\ "
 }
 
-STYLE_COMMANDS = (
+STYLE_WRAPPER_COMMANDS = (
     r"\mathrm", r"\mathbf", r"\mathit", r"\mathsf", r"\mathtt",
-    r"\operatorname", r"\textstyle", r"\displaystyle",
+    r"\operatorname",
 )
+STYLE_DECLARATIONS = (
+    r"\textstyle", r"\displaystyle", r"\scriptstyle", r"\scriptscriptstyle",
+)
+STYLE_COMMANDS = STYLE_WRAPPER_COMMANDS + STYLE_DECLARATIONS
 
 FUNCTION_COMMANDS = {
     r"\sin": "sin",
@@ -145,10 +152,75 @@ def _normalize_latex(latex: str) -> str:
     text = re.sub(r"\\\\(?=[A-Za-z]+\b)", r"\\", text)
 
     text = re.sub(r"^[:;]+", "", text)
+
+    # Canonicalize malformed environment/control syntax occasionally produced by
+    # OCR. These variants used to reach the fallback parser as literal words and
+    # show up in Word as "begin array" / "ctherefore".
+    env_names = r"cases|array|matrix|smallmatrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|aligned|alignedat|gathered|split"
+    # Normalize already-slashed variants with odd whitespace first, so the
+    # parser can reliably find the matching end token.
+    text = re.sub(
+        rf"\\begin\s*\{{\s*({env_names})\s*\}}",
+        lambda m: rf"\begin{{{m.group(1)}}}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"\\end\s*\{{\s*({env_names})\s*\}}",
+        lambda m: rf"\end{{{m.group(1)}}}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(?<!\\)\bbegin\s*\{{\s*({env_names})\s*\}}",
+        lambda m: rf"\begin{{{m.group(1)}}}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(?<!\\)\bend\s*\{{\s*({env_names})\s*\}}",
+        lambda m: rf"\end{{{m.group(1)}}}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # Also recover the common OCR form "begin array" without braces.
+    text = re.sub(
+        rf"(?<!\\)\bbegin\s+({env_names})\b",
+        lambda m: rf"\begin{{{m.group(1)}}}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        rf"(?<!\\)\bend\s+({env_names})\b",
+        lambda m: rf"\end{{{m.group(1)}}}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"(?<!\\)\bctherefore\b", r"\\ctherefore", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<!\\)\btherefore\b", r"\\therefore", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<!\\)\bbecause\b", r"\\because", text, flags=re.IGNORECASE)
+
+    # FormulaNet often represents a system as
+    # \left\{\begin{array}{l}...\end{array}\right. . Convert that
+    # pattern to ``cases`` before removing delimiter commands so the built-in
+    # OMML parser can create a real stretchy left brace.
+    text = re.sub(
+        r"\\left\\\{\s*\\begin\{array\}\s*\{[^{}]*\}(.*?)\\end\{array\}\s*\\right\.",
+        lambda m: r"\begin{cases}" + m.group(1) + r"\end{cases}",
+        text,
+        flags=re.DOTALL,
+    )
+    # Invisible TeX delimiter (\right.) must not become a visible period.
+    text = re.sub(r"\\(?:left|right)\s*\.", "", text)
     text = text.replace(r"\left", "").replace(r"\right", "")
     text = text.replace(r"\!", "")
     text = text.replace("\u2212", "-")  # Unicode minus -> normal math minus.
     return text.strip()
+
+
+def normalize_formula_latex(latex: str) -> str:
+    """Public canonicalizer shared by OCR/debug/DOCX paths."""
+    return _normalize_latex(latex)
 
 
 # ---------------------------------------------------------------------------
@@ -598,11 +670,27 @@ class _Parser:
                 if nary_matched:
                     continue
 
-                # Matrices / cases.
-                begin_match = re.match(r"\\begin\{(cases|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix)\}", self.text[self.i:])
+                # Matrix-like environments. FormulaNet commonly emits
+                # ``\begin{array}{l}...`` for systems of equations. The older
+                # parser did not understand ``array`` and literally leaked
+                # "begin array" into Word. Consume the environment and its
+                # optional column preamble instead of exposing LaTeX syntax.
+                begin_match = re.match(
+                    r"\\begin\s*\{\s*(cases|array|matrix|smallmatrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|aligned|alignedat|gathered|split)\s*\}",
+                    self.text[self.i:],
+                )
                 if begin_match:
                     env = begin_match.group(1)
                     self.i += len(begin_match.group(0))
+
+                    # array: \begin{array}{cc}; alignedat: \begin{alignedat}{2}
+                    # Both suffix groups are layout metadata, not equation text.
+                    if env in {"array", "alignedat"}:
+                        while self.i < len(self.text) and self.text[self.i].isspace():
+                            self.i += 1
+                        if self.i < len(self.text) and self.text[self.i] == "{":
+                            _, self.i = _read_group(self.text, self.i)
+
                     end_token = rf"\end{{{env}}}"
                     end = self.text.find(end_token, self.i)
                     if end < 0:
@@ -611,6 +699,7 @@ class _Parser:
                     else:
                         body = self.text[self.i:end]
                         self.i = end + len(end_token)
+
                     rows = [
                         [_Parser(cell).parse() for cell in row]
                         for row in _split_matrix_body(body)
@@ -631,9 +720,30 @@ class _Parser:
                         nodes.append(matrix_node)
                     continue
 
-                # Style wrappers: keep their content, ignore styling instruction.
+                # Unsupported environments: consume only the environment token
+                # so raw strings such as "begin aligned" / "end aligned" can
+                # never leak into the document. The body is still parsed using
+                # the normal lightweight rules.
+                generic_env = re.match(r"\\(?:begin|end)\s*\{[^{}]+\}", self.text[self.i:])
+                if generic_env:
+                    self.i += len(generic_env.group(0))
+                    continue
+
+                # Style declarations such as \displaystyle do not take an
+                # argument. Treating them as wrappers used to steal the next
+                # command (often \frac) and corrupt the equation tree.
+                declaration_matched = False
+                for token in STYLE_DECLARATIONS:
+                    if self.text.startswith(token, self.i):
+                        self.i += len(token)
+                        declaration_matched = True
+                        break
+                if declaration_matched:
+                    continue
+
+                # Style wrappers: keep their content, ignore visual styling.
                 style_matched = False
-                for token in STYLE_COMMANDS:
+                for token in STYLE_WRAPPER_COMMANDS:
                     if self.text.startswith(token, self.i):
                         self.i += len(token)
                         body = self._read_required_group()
@@ -684,14 +794,13 @@ class _Parser:
                     self.i += 2
                     continue
 
-                # Unknown command: consume it but keep the readable command name.
+                # Unknown command: consume it silently. Keeping the command
+                # name used to leak raw LaTeX such as "begin", "array" or
+                # "therefore" into the generated DOCX. Known semantic commands
+                # are handled above; unknown control words are safer to omit.
                 m = re.match(r"\\[A-Za-z]+", self.text[self.i:])
                 if m:
-                    cmd = m.group(0)
-                    self.i += len(cmd)
-                    readable = cmd[1:]
-                    if readable:
-                        nodes.append(_mr(readable))
+                    self.i += len(m.group(0))
                     continue
 
                 # Row separator / lone slash.
@@ -716,6 +825,25 @@ class _Parser:
         return nodes
 
 
+
+def _omml_has_raw_latex(node) -> bool:
+    """Reject an OMML tree if textual nodes still contain control syntax."""
+    if node is None:
+        return False
+    try:
+        text = "".join(node.itertext())
+    except Exception:
+        return False
+    lowered = text.lower()
+    forbidden_words = (
+        "begin array", "end array", "begin aligned", "end aligned",
+        "begin cases", "end cases", "ctherefore",
+    )
+    if "\\" in text or any(token in lowered for token in forbidden_words):
+        return True
+    return False
+
+
 def _latex_to_omml_fallback(latex: str):
     nodes = _Parser(latex).parse()
     if not nodes:
@@ -731,51 +859,93 @@ def _latex_to_omml_fallback(latex: str):
 # ---------------------------------------------------------------------------
 
 
-def latex_to_omml(latex: str, prefer_office: bool = True):
-    """
-    Convert LaTeX to a native inline Word <m:oMath> element.
+def latex_to_omml(latex: str, prefer_office: Optional[bool] = None):
+    """Convert LaTeX to an inline native Word ``<m:oMath>`` element.
 
-    The preferred path is latex2mathml + Microsoft's MML2OMML.XSL. If that
-    backend is unavailable or rejects a formula, the built-in parser is used.
+    The built-in parser is the default so conversion works on computers where
+    Microsoft Word/Office is not installed. The legacy Office stylesheet path
+    can be enabled explicitly with ``IMGTOWORD_OMML_BACKEND=office`` or by
+    passing ``prefer_office=True``.
     """
     normalized = _normalize_latex(latex)
     if not normalized:
         return None
+
+    if prefer_office is None:
+        prefer_office = os.environ.get(
+            "IMGTOWORD_OMML_BACKEND", "builtin"
+        ).strip().lower() == "office"
 
     if prefer_office:
         node = _latex_to_omml_office(normalized)
         if node is not None:
             return node
 
-    return _latex_to_omml_fallback(normalized)
+    node = _latex_to_omml_fallback(normalized)
+    if node is not None and not _omml_has_raw_latex(node):
+        return node
+
+    # Last-resort native OMML text. It is not as pretty as structured OMML, but
+    # it is guaranteed to contain no raw TeX control words.
+    linear = latex_to_linear_text(normalized)
+    if not linear:
+        return None
+    safe_root = _m("oMath")
+    safe_root.append(_mr(linear))
+    return safe_root
 
 
 def formula_backend_status() -> dict:
-    """Small debug helper used by main/rebuilder logs."""
-    xsl = find_mml2omml_xsl()
+    """Debug status for the equation backend without requiring Office."""
+    requested = os.environ.get("IMGTOWORD_OMML_BACKEND", "builtin").strip().lower()
+    xsl = find_mml2omml_xsl() if requested == "office" else None
+    office_ready = _latex2mathml_convert is not None and xsl is not None
+    active = "office" if requested == "office" and office_ready else "builtin"
     return {
+        "active_backend": active,
+        "builtin_omml": True,
+        "requires_microsoft_word": False,
         "latex2mathml": _latex2mathml_convert is not None,
         "mml2omml_xsl": str(xsl) if xsl else None,
-        "preferred_backend_ready": _latex2mathml_convert is not None and xsl is not None,
+        "office_backend_ready": office_ready,
+        # Backward-compatible key used by older log code.
+        "preferred_backend_ready": active == "builtin" or office_ready,
         "fallback_parser": True,
     }
 
 
 def latex_to_linear_text(latex: str) -> str:
-    """Readable compact fallback; never emits a long raw LaTeX command string."""
+    """Readable compact fallback that never emits raw LaTeX control syntax."""
     s = _normalize_latex(latex)
-    for command, symbol in COMMAND_MAP.items():
+    if not s:
+        return ""
+
+    # Strip matrix/alignment wrappers and layout-only column specifications.
+    s = re.sub(
+        r"\\begin\{(array|alignedat)\}\s*\{[^{}]*\}",
+        "",
+        s,
+    )
+    s = re.sub(r"\\begin\{[^{}]+\}", "", s)
+    s = re.sub(r"\\end\{[^{}]+\}", "", s)
+    s = s.replace(r"\\", "; ").replace("&", " ")
+
+    for command, symbol in sorted(COMMAND_MAP.items(), key=lambda kv: -len(kv[0])):
         s = s.replace(command, symbol)
-    for command, name in FUNCTION_COMMANDS.items():
+    for command, name in sorted(FUNCTION_COMMANDS.items(), key=lambda kv: -len(kv[0])):
         s = s.replace(command, name)
-    for command in SPACE_COMMANDS:
+    for command in sorted(SPACE_COMMANDS, key=len, reverse=True):
         s = s.replace(command, " ")
-    for command in STYLE_COMMANDS:
+    for command in sorted(STYLE_COMMANDS, key=len, reverse=True):
         s = s.replace(command, "")
 
+    # Preserve human-readable content from common wrappers.
+    s = re.sub(r"\\text\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\operatorname\{([^{}]*)\}", r"\1", s)
+
     frac_re = re.compile(r"\\(?:dfrac|tfrac|frac)\{([^{}]+)\}\{([^{}]+)\}")
-    sqrt_re = re.compile(r"\\sqrt\{([^{}]+)\}")
-    for _ in range(8):
+    sqrt_re = re.compile(r"\\sqrt(?:\[[^\]]+\])?\{([^{}]+)\}")
+    for _ in range(10):
         ns = frac_re.sub(r"(\1)/(\2)", s)
         ns = sqrt_re.sub(r"√(\1)", ns)
         if ns == s:
@@ -788,7 +958,13 @@ def latex_to_linear_text(latex: str) -> str:
     s = re.sub(r"\^\{([0-9+\-=()]+)\}", lambda m: m.group(1).translate(sup_map), s)
     s = re.sub(r"_([0-9])", lambda m: m.group(1).translate(sub_map), s)
     s = re.sub(r"\^([0-9])", lambda m: m.group(1).translate(sup_map), s)
+
+    # Remove any remaining control words / delimiters. Never fall back to raw
+    # LaTeX because that is exactly what caused visible "begin array" leaks.
+    s = re.sub(r"\\[A-Za-z]+\*?", "", s)
+    s = s.replace("\\", "")
     s = s.replace("{", "").replace("}", "")
-    s = re.sub(r"\\[A-Za-z]+", "", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s*;\s*", "; ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ;")
     return s
+

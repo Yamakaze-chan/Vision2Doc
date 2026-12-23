@@ -11,7 +11,7 @@ env/
 build/
 dist/
 output_app/
-lib/
+lib/vietocr/weights/
 
 # Runtime data
 input/

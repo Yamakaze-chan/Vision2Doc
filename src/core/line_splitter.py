@@ -3,6 +3,7 @@ import numpy as np
 
 
 class TextLineSplitter:
+    PATCH_VERSION = "V13"
     def __init__(
         self,
         max_skew_angle: float = 3.0,
@@ -12,6 +13,7 @@ class TextLineSplitter:
         padding_y: int = 2,
         gap_threshold_ratio: float = 0.12,
         min_segment_ink_ratio: float = 0.025,
+        local_deskew: bool = False,
     ):
         self.max_skew_angle = max_skew_angle
         self.skew_step = skew_step
@@ -20,6 +22,10 @@ class TextLineSplitter:
         self.padding_y = padding_y
         self.gap_threshold_ratio = gap_threshold_ratio
         self.min_segment_ink_ratio = min_segment_ink_ratio
+        # The page-level DocumentPreprocessor already handles deskew. Doing a
+        # second per-block rotation makes wide OCR line boxes overlap heavily.
+        # Keep it opt-in for legacy experiments only.
+        self.local_deskew = bool(local_deskew)
 
     # =========================================================
     # PREPROCESS
@@ -51,6 +57,10 @@ class TextLineSplitter:
         h, w = gray.shape
         center = (w / 2.0, h / 2.0)
         binary = self._binarize(gray)
+
+        identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        if not self.local_deskew or self.max_skew_angle <= 0:
+            return binary, 0.0, identity
 
         best_angle, best_score, best_binary = 0.0, -1.0, binary
         angles = np.arange(
@@ -119,7 +129,7 @@ class TextLineSplitter:
         Tìm các khoảng trắng thật sự giữa hai dòng.
 
         Đây là phần sửa chính cho các trường hợp:
-        - một bbox chứa cả dòng cuối Câu 3 + tiêu đề Câu 4;
+        - một bbox chứa hai dòng vật lý liền nhau;
         - cell bảng có 3-4 dòng nhưng valley cũ không tìm được;
         - tránh tách một sliver/noise rất mỏng thành dòng OCR giả.
         """
@@ -272,27 +282,170 @@ class TextLineSplitter:
 
         return pts
 
-    def _find_split_points(self, projection: np.ndarray) -> list[int]:
-        """
-        V4: kết hợp strong gaps + weak valleys.
 
-        Strong gap cứu các dòng bị bỏ như "Câu 4" và multi-line table cells.
-        Valley giữ recall khi hai dòng nằm sát nhau.
+    def _find_ink_band_split_points(self, binary: np.ndarray) -> list[int]:
+        """Detect real text-row gaps from binary ink bands.
+
+        Unlike weak projection valleys, this only proposes a split when there is
+        an actual low-ink/blank band between two substantial rows. This makes the
+        splitter much less likely to cut through Vietnamese diacritics, fraction
+        remnants, or camera noise.
+        """
+        if binary is None or binary.size == 0:
+            return []
+
+        h, w = binary.shape[:2]
+        if h < 10 or w < 12:
+            return []
+
+        projection = np.sum(binary > 0, axis=1).astype(np.float32)
+        # A row is active if it contains a small but meaningful amount of ink.
+        row_threshold = max(2.0, w * 0.0025)
+        active = projection >= row_threshold
+
+        # Close tiny vertical holes so accents/dots remain attached to the body
+        # line instead of becoming their own pseudo-row.
+        active_u8 = (active.astype(np.uint8) * 255).reshape(-1, 1)
+        close_k = max(3, min(7, int(round(h * 0.035))))
+        if close_k % 2 == 0:
+            close_k += 1
+        active_u8 = cv2.morphologyEx(
+            active_u8,
+            cv2.MORPH_CLOSE,
+            np.ones((close_k, 1), np.uint8),
+            iterations=1,
+        )
+        active = active_u8[:, 0] > 0
+
+        bands = []
+        start = None
+        for y, on in enumerate(active):
+            if on and start is None:
+                start = y
+            elif not on and start is not None:
+                bands.append([start, y])
+                start = None
+        if start is not None:
+            bands.append([start, h])
+
+        # Ignore extremely small ink bands. They are usually dust, punctuation
+        # fragments, or the top/bottom edge of a glyph.
+        substantial = []
+        min_band_ink = max(8.0, float(np.sum(binary > 0)) * 0.010)
+        for y1, y2 in bands:
+            if y2 - y1 < 3:
+                continue
+            ink = float(np.sum(binary[y1:y2] > 0))
+            if ink >= min_band_ink:
+                substantial.append([y1, y2])
+
+        if len(substantial) < 2:
+            return []
+
+        heights = [b[1] - b[0] for b in substantial]
+        median_h = max(4.0, float(np.median(heights)))
+        points = []
+        for a, b in zip(substantial[:-1], substantial[1:]):
+            gap = b[0] - a[1]
+            # Require a visible gap, not merely a one-pixel projection dip.
+            if gap >= max(2, int(round(median_h * 0.10))):
+                points.append(int(round((a[1] + b[0]) / 2.0)))
+        return points
+
+    def _find_component_split_points(self, binary: np.ndarray) -> list[int]:
+        """Find physical rows using connected ink bands as a projection fallback.
+
+        Projection valleys can disappear when a layout block contains two lines
+        connected by accents, braces or camera noise. A light horizontal/vertical
+        dilation groups glyphs belonging to the same row, then gaps between row
+        bands provide additional split candidates.
+        """
+        if binary is None or binary.size == 0:
+            return []
+
+        h, w = binary.shape[:2]
+        if h < 10 or w < 10:
+            return []
+
+        ink = (binary > 0).astype(np.uint8) * 255
+        kx = max(5, min(41, int(round(w * 0.018))))
+        ky = 3 if h >= 24 else 2
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
+        joined = cv2.dilate(ink, kernel, iterations=1)
+
+        n, _, stats, _ = cv2.connectedComponentsWithStats(joined, 8)
+        bands = []
+        min_width = max(10, int(round(w * 0.035)))
+        for i in range(1, n):
+            x, y, cw, ch, area = stats[i]
+            if ch < 3 or cw < min_width or area < 12:
+                continue
+            bands.append([int(y), int(y + ch)])
+
+        if len(bands) < 2:
+            return []
+
+        bands.sort(key=lambda b: (b[0], b[1]))
+        merged = [bands[0]]
+        for y1, y2 in bands[1:]:
+            prev = merged[-1]
+            # Same physical row: y-ranges overlap or are separated only by an
+            # accent-sized gap.
+            if y1 <= prev[1] + 2:
+                prev[1] = max(prev[1], y2)
+            else:
+                merged.append([y1, y2])
+
+        if len(merged) < 2:
+            return []
+
+        points = []
+        for a, b in zip(merged[:-1], merged[1:]):
+            gap_start, gap_end = a[1], b[0]
+            if gap_end - gap_start >= 2:
+                points.append(int(round((gap_start + gap_end) / 2.0)))
+        return points
+
+    def _find_split_points(self, projection: np.ndarray, binary: np.ndarray | None = None) -> list[int]:
+        """V8: split only on physically supported row gaps.
+
+        The previous V7 combined strong gaps + component gaps + every weak
+        valley. On photographed pages that was still too eager and could cut a
+        single printed row into two OCR crops. V8 treats weak valleys only as a
+        last-resort candidate and keeps them only when the local projection is
+        almost blank.
         """
         h = len(projection)
         if h < 10:
             return []
 
         strong = self._find_gap_split_points(projection)
-        weak = self._find_valley_split_points(projection)
+        ink_band = self._find_ink_band_split_points(binary) if binary is not None else []
+        component = self._find_component_split_points(binary) if binary is not None else []
 
-        points = self._cluster_points([*strong, *weak], h)
-        points = self._prune_artifact_splits(projection, points)
+        primary = self._cluster_points([*strong, *ink_band, *component], h)
 
+        # Weak valleys are accepted only if the valley itself is close to blank.
+        # This keeps recall for tightly spaced rows without re-introducing the
+        # common cut-through-glyph failure.
+        if not primary:
+            smoothed = self._smooth_projection(projection)
+            max_value = float(np.max(smoothed)) if len(smoothed) else 0.0
+            weak = []
+            if max_value > 0:
+                for p in self._find_valley_split_points(projection):
+                    lo = max(0, p - 1)
+                    hi = min(len(smoothed), p + 2)
+                    local = float(np.mean(smoothed[lo:hi])) if hi > lo else max_value
+                    if local <= max_value * 0.16:
+                        weak.append(p)
+            primary = self._cluster_points(weak, h)
+
+        points = self._prune_artifact_splits(projection, primary)
         if not points:
             return []
 
-        min_distance = max(5, int(round(h * 0.05)))
+        min_distance = max(6, int(round(h * 0.06)))
         filtered = []
         last = 0
         for p in points:
@@ -309,8 +462,9 @@ class TextLineSplitter:
     # MAP LINE TO ORIGINAL IMAGE
     # =========================================================
 
-    def _map_line_box(
+    def _map_line_box_by_ink(
         self,
+        original_binary: np.ndarray,
         start_y: int,
         end_y: int,
         width: int,
@@ -318,23 +472,98 @@ class TextLineSplitter:
         inverse_matrix: np.ndarray,
         offset_x: int,
         offset_y: int,
+        angle: float,
     ) -> list[int]:
-        points = np.array(
-            [[0, start_y], [width, start_y], [0, end_y], [width, end_y]],
-            dtype=np.float32,
-        ).reshape(-1, 1, 2)
+        """Map one deskewed row back using component ownership, not a strip AABB.
 
-        transformed = cv2.transform(points, inverse_matrix).reshape(-1, 2)
-        ux1, uy1 = np.floor(np.min(transformed, axis=0)).astype(int)
-        ux2, uy2 = np.ceil(np.max(transformed, axis=0)).astype(int)
+        A wide photographed line can be slanted enough that *any* full-width
+        axis-aligned rectangle overlaps the neighbouring row. V8 warped a whole
+        horizontal strip back and therefore still captured ink from adjacent
+        lines. V9 assigns each connected glyph/component to exactly one deskewed
+        row by transforming its centroid, then derives Y from those owned
+        components. This keeps OCR line crops non-overlapping while preserving
+        the original page coordinates for DOCX reconstruction.
+        """
+        start_y = max(0, int(start_y))
+        end_y = min(height, int(end_y))
+        if end_y <= start_y:
+            return [offset_x, offset_y + start_y, offset_x + width, offset_y + end_y]
 
+        # inverse_matrix maps deskewed -> original; invert it to map original
+        # component centroids into the deskewed coordinate system.
+        try:
+            forward = cv2.invertAffineTransform(inverse_matrix)
+        except Exception:
+            forward = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+
+        n, _, stats, centroids = cv2.connectedComponentsWithStats(
+            (original_binary > 0).astype(np.uint8), 8
+        )
+        owned = []
+        for i in range(1, n):
+            x, y, cw, ch, area = stats[i]
+            if area < 2 or cw < 1 or ch < 2:
+                continue
+
+            cx, cy = centroids[i]
+            pt = np.array([[[float(cx), float(cy)]]], dtype=np.float32)
+            mapped = cv2.transform(pt, forward).reshape(-1, 2)[0]
+            dy = float(mapped[1])
+            if start_y <= dy < end_y:
+                owned.append((int(x), int(y), int(cw), int(ch), int(area)))
+
+        if owned:
+            # Robustly ignore isolated dust far above/below the main glyph band.
+            ys1 = np.array([y for _, y, _, _, _ in owned], dtype=np.float32)
+            ys2 = np.array([y + ch for _, y, _, ch, _ in owned], dtype=np.float32)
+            areas = np.array([area for *_, area in owned], dtype=np.float32)
+            if len(owned) >= 4:
+                median_top = float(np.median(ys1))
+                median_bottom = float(np.median(ys2))
+                ref_h = max(3.0, median_bottom - median_top)
+                filtered = [
+                    comp for comp in owned
+                    if comp[4] >= 3
+                    and comp[1] <= median_bottom + ref_h * 1.2
+                    and comp[1] + comp[3] >= median_top - ref_h * 1.2
+                ]
+                if filtered:
+                    owned = filtered
+
+            y1 = min(y for _, y, _, _, _ in owned)
+            y2 = max(y + ch for _, y, _, ch, _ in owned)
+            # Keep the parent X extent so inline formula routing still has the
+            # expected horizontal context. Y is the only dimension that causes
+            # cross-line contamination.
+            pad = max(0, int(self.padding_y))
+            # IMPORTANT: the ownership interval [start_y, end_y) is exclusive
+            # to this physical row. Never let padding cross that interval,
+            # otherwise the same glyph/diacritic can appear in two adjacent
+            # VietOCR crops and the Transformer decoder starts inventing words.
+            local_y1 = max(start_y, y1 - pad)
+            local_y2 = min(end_y, y2 + pad)
+            if local_y2 - local_y1 < 4:
+                local_y1, local_y2 = start_y, end_y
+            return [
+                offset_x,
+                offset_y + max(0, local_y1),
+                offset_x + width,
+                offset_y + min(height, local_y2),
+            ]
+
+        # Fallback: map the row centre at the block centre. Avoid full-width
+        # corner mapping because it inflates Y for non-zero rotation angles.
+        cx = width / 2.0
+        pts = np.array([[[cx, start_y]], [[cx, end_y]]], dtype=np.float32)
+        mapped = cv2.transform(pts, inverse_matrix).reshape(-1, 2)
+        y1 = int(np.floor(np.min(mapped[:, 1])))
+        y2 = int(np.ceil(np.max(mapped[:, 1])))
         return [
-            offset_x + max(0, ux1),
-            offset_y + max(0, uy1),
-            offset_x + min(width, ux2),
-            offset_y + min(height, uy2),
+            offset_x,
+            offset_y + max(0, y1),
+            offset_x + width,
+            offset_y + min(height, y2),
         ]
-
 
     # =========================================================
     # POST-FILTER FALSE LINE FRAGMENTS
@@ -382,51 +611,65 @@ class TextLineSplitter:
 
     def _filter_false_line_fragments(self, image: np.ndarray, line_boxes: list[list[int]]) -> list[list[int]]:
         """
-        Loại các line giả do projection cắt xuyên một dòng chữ thật.
+        Repair projection splits that cut THROUGH one physical text line.
 
-        Sửa trực tiếp các lỗi kiểu:
-        - "THÔNG BÁO" bị tách thành một mảnh trên -> VietOCR đọc thành dãy số;
-        - "Kết quả kiểm nghiệm..." bị tách phần đầu nét chữ thành một dòng rác;
-        - cell bảng có một line 12-20 px nằm giữa hai line thật.
-
-        Không dựa vào nội dung OCR nên vẫn an toàn với mã số thật.
+        Older versions simply dropped a suspicious thin fragment. That avoided
+        hallucinated OCR, but it could also throw away Vietnamese diacritics or
+        the top/bottom half of real glyphs. V5 merges edge-cut fragments back
+        into the most plausible neighbour; only isolated low-ink slivers are
+        discarded.
         """
         if len(line_boxes) <= 1:
             return line_boxes
 
-        stats = [self._line_fragment_stats(image, box) for box in line_boxes]
-        drop = set()
+        boxes = [list(map(int, b)) for b in line_boxes]
+        stats = [self._line_fragment_stats(image, box) for box in boxes]
+        merge_target: dict[int, int] = {}
+        drop: set[int] = set()
 
-        # 1) Fragment bị cắt xuyên nét chữ ở biên dưới/trên.
-        # Một line hoàn chỉnh thường có khoảng trắng ở mép crop; line bị cắt giữa
-        # thân chữ có edge ink rất cao và lượng ink nhỏ hơn line kế bên.
+        # 1) Fragment whose crop boundary passes through glyph ink -> merge it
+        # into the stronger adjacent line instead of deleting real pixels.
         for i, st in enumerate(stats):
             ink = max(1.0, st["ink"])
+            candidates: list[int] = []
 
             if i + 1 < len(stats):
                 nxt = stats[i + 1]
                 if (
                     st["bottom_edge"] >= 0.45
-                    and nxt["ink"] >= ink * 1.8
-                    and nxt["height"] >= max(8, int(st["height"] * 0.65))
+                    and nxt["ink"] >= ink * 1.55
+                    and nxt["height"] >= max(8, int(st["height"] * 0.60))
                 ):
-                    drop.add(i)
+                    candidates.append(i + 1)
 
             if i > 0:
                 prv = stats[i - 1]
                 if (
                     st["top_edge"] >= 0.45
-                    and prv["ink"] >= ink * 1.8
-                    and prv["height"] >= max(8, int(st["height"] * 0.65))
+                    and prv["ink"] >= ink * 1.55
+                    and prv["height"] >= max(8, int(st["height"] * 0.60))
                 ):
-                    drop.add(i)
+                    candidates.append(i - 1)
 
-        # 2) Sliver nội bộ rất mỏng nằm giữa hai line thật.
-        # Đây là lỗi thường gặp với dấu tiếng Việt hoặc khoảng trắng trong glyph.
+            if candidates:
+                merge_target[i] = max(candidates, key=lambda j: stats[j]["ink"])
+
+        # Resolve merge chains (A -> B -> C) to one stable root.
+        def root(index: int) -> int:
+            seen = set()
+            while index in merge_target and index not in seen:
+                seen.add(index)
+                index = merge_target[index]
+            return index
+
+        merge_target = {i: root(t) for i, t in merge_target.items()}
+
+        # 2) Internal sliver with little ink and no evidence of being a cut glyph
+        # is true noise. Keep real short lines such as "1)" by requiring BOTH a
+        # very small height and very low ink relative to neighbours.
         for i in range(1, len(stats) - 1):
-            if i in drop:
+            if i in merge_target:
                 continue
-
             st = stats[i]
             left = stats[i - 1]
             right = stats[i + 1]
@@ -434,19 +677,140 @@ class TextLineSplitter:
             ref_ink = max(left["ink"], right["ink"], 1.0)
 
             if (
-                st["height"] < max(8.0, ref_h * 0.45)
-                and st["ink"] < ref_ink * 0.35
+                st["height"] < max(7.0, ref_h * 0.38)
+                and st["ink"] < ref_ink * 0.24
+                and st["top_edge"] < 0.38
+                and st["bottom_edge"] < 0.38
             ):
                 drop.add(i)
 
-        kept = [box for i, box in enumerate(line_boxes) if i not in drop]
+        groups: dict[int, list[int]] = {}
+        for i in range(len(boxes)):
+            if i in drop:
+                continue
+            target = root(i) if i in merge_target else i
+            if target in drop:
+                continue
+            groups.setdefault(target, []).append(i)
 
-        if kept:
-            return kept
+        repaired: list[list[int]] = []
+        for _, indices in sorted(groups.items(), key=lambda kv: min(kv[1])):
+            members = [boxes[i] for i in indices]
+            repaired.append([
+                min(b[0] for b in members),
+                min(b[1] for b in members),
+                max(b[2] for b in members),
+                max(b[3] for b in members),
+            ])
 
-        # Fallback cực hiếm: giữ line có nhiều ink nhất thay vì trả rỗng.
+        if repaired:
+            repaired.sort(key=lambda b: (b[1], b[0]))
+            return repaired
+
+        # Extremely rare fallback: preserve the strongest line rather than
+        # returning an empty list.
         best = int(np.argmax([st["ink"] for st in stats]))
-        return [line_boxes[best]]
+        return [boxes[best]]
+
+
+    def _resolve_line_box_overlaps(self, boxes: list[list[int]]) -> list[list[int]]:
+        """Guarantee that adjacent OCR rows never share source pixels.
+
+        V9 only repaired small overlaps. The real debug output showed 10 px
+        overlaps between 20-30 px text rows, which is enough for VietOCR to see
+        parts of the neighbouring sentence. V10 makes non-overlap an invariant.
+        """
+        if len(boxes) <= 1:
+            return boxes
+
+        out = [list(map(int, b)) for b in sorted(boxes, key=lambda b: (b[1], b[0]))]
+        for i in range(len(out) - 1):
+            a, b = out[i], out[i + 1]
+            if a[3] <= b[1]:
+                continue
+
+            # Split between the row centres. This is more stable than using the
+            # overlap midpoint when one bbox is much taller because of accents.
+            ac = (a[1] + a[3]) / 2.0
+            bc = (b[1] + b[3]) / 2.0
+            split_y = int(round((ac + bc) / 2.0))
+
+            # Preserve at least 4 px for either crop. If geometry is extremely
+            # broken, fall back to the midpoint of the overlapping edges.
+            low = a[1] + 4
+            high = b[3] - 4
+            if low <= high:
+                split_y = max(low, min(high, split_y))
+            else:
+                split_y = int(round((a[3] + b[1]) / 2.0))
+
+            a[3] = max(a[1] + 1, split_y)
+            b[1] = min(b[3] - 1, split_y)
+
+        # Final defensive pass: no positive vertical intersection is allowed.
+        for i in range(len(out) - 1):
+            if out[i][3] > out[i + 1][1]:
+                cut = int(round((out[i][3] + out[i + 1][1]) / 2.0))
+                out[i][3] = cut
+                out[i + 1][1] = cut
+        return [b for b in out if b[3] - b[1] >= 4 and b[2] > b[0]]
+
+    def _drop_post_overlap_slivers(self, image: np.ndarray, line_boxes: list[list[int]]) -> list[list[int]]:
+        """Drop razor-thin rows that are created *by overlap resolution*.
+
+        V10 correctly made rows non-overlapping, but an overlap cut can leave a
+        6-10 px strip between two real ~30-40 px text rows. VietOCR then expands
+        that strip into hallucinated English words such as MANATIONALIZATION.
+        Such strips are not physical text lines: they are just the top/bottom
+        residue of a neighbouring row. Run this guard after overlap repair.
+        """
+        if len(line_boxes) <= 1:
+            return line_boxes
+
+        boxes = [list(map(int, b)) for b in sorted(line_boxes, key=lambda b: (b[1], b[0]))]
+        heights = [max(0, b[3] - b[1]) for b in boxes]
+        stats = [self._line_fragment_stats(image, b) for b in boxes]
+        drop: set[int] = set()
+
+        for i, (box, h) in enumerate(zip(boxes, heights)):
+            neighbours = []
+            if i > 0:
+                neighbours.append(heights[i - 1])
+            if i + 1 < len(boxes):
+                neighbours.append(heights[i + 1])
+            if not neighbours:
+                continue
+
+            ref_h = float(np.median([v for v in neighbours if v > 0])) if any(v > 0 for v in neighbours) else 0.0
+            if ref_h <= 0:
+                continue
+
+            # Absolute floor catches the 6/9 px artefacts from the real V10
+            # debug output. Relative floor adapts to larger scans.
+            thin_limit = max(10.0, ref_h * 0.34)
+            if h >= thin_limit:
+                continue
+
+            # A genuine short line may still contain a healthy amount of ink.
+            # A shave-off strip normally has little ink compared with either
+            # neighbour and/or has ink cut by one of its Y boundaries.
+            neighbour_inks = []
+            if i > 0:
+                neighbour_inks.append(stats[i - 1]["ink"])
+            if i + 1 < len(boxes):
+                neighbour_inks.append(stats[i + 1]["ink"])
+            ref_ink = max(neighbour_inks or [1.0])
+            st = stats[i]
+            cut_edge = max(st["top_edge"], st["bottom_edge"]) >= 0.34
+            low_ink = st["ink"] < max(1.0, ref_ink * 0.34)
+
+            # If it is extremely thin, geometry alone is enough. Otherwise
+            # require supporting ink evidence to avoid deleting a real caption.
+            if h <= 7 or low_ink or cut_edge:
+                drop.add(i)
+
+        kept = [b for i, b in enumerate(boxes) if i not in drop]
+        return kept if kept else boxes
 
     # =========================================================
     # MAIN
@@ -470,9 +834,10 @@ class TextLineSplitter:
             else crop.copy()
         )
 
+        original_binary = self._binarize(gray)
         binary, angle, inverse_matrix = self._deskew_crop(gray)
         projection = np.sum(binary > 0, axis=1).astype(np.float32)
-        split_points = self._find_split_points(projection)
+        split_points = self._find_split_points(projection, binary=binary)
 
         if not split_points:
             return [[x1, y1, x2, y2]]
@@ -485,18 +850,27 @@ class TextLineSplitter:
             if end_y - start_y < 4:
                 continue
 
-            line_box = self._map_line_box(
-                start_y=max(0, start_y - self.padding_y),
-                end_y=min(height, end_y + self.padding_y),
+            line_box = self._map_line_box_by_ink(
+                original_binary=original_binary,
+                # Ownership intervals must be disjoint. Padding is applied
+                # *inside* _map_line_box_by_ink and is clipped to these bounds.
+                start_y=max(0, start_y),
+                end_y=min(height, end_y),
                 width=width,
                 height=height,
                 inverse_matrix=inverse_matrix,
                 offset_x=x1,
                 offset_y=y1,
+                angle=angle,
             )
             line_boxes.append(line_box)
 
         line_boxes = self._filter_false_line_fragments(image, line_boxes)
+        line_boxes = self._resolve_line_box_overlaps(line_boxes)
+        # V11: overlap repair itself can create razor-thin residue rows. Filter
+        # once more *after* cutting, then re-assert non-overlap.
+        line_boxes = self._drop_post_overlap_slivers(image, line_boxes)
+        line_boxes = self._resolve_line_box_overlaps(line_boxes)
 
         # Nếu một split giả bị loại và chỉ còn 1 line hợp lệ thì phải giữ line
         # đó. Không được quay lại full block, nếu không VietOCR lại nhìn thấy

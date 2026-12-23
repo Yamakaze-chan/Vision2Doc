@@ -39,7 +39,7 @@ def estimate_skew_angle(
 
     angles = []
     for line in lines:
-        x1, y1, x2, y2 = line[0]
+        x1, y1, x2, y2 = np.asarray(line).reshape(-1)[:4]
         dx = x2 - x1
         dy = y2 - y1
         if dx == 0:
