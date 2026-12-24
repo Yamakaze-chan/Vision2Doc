@@ -10,7 +10,7 @@ from typing import Optional, List, Tuple
 
 from docx import Document
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_BREAK
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, Twips
@@ -25,6 +25,7 @@ from src.reconstruction.layout_builder import (
 )
 from src.reconstruction.document_structure import get_line_geometry, paragraph_groups, plain_line
 from src.reconstruction.column_bands import ColumnBand, find_column_bands
+from src.reconstruction.adaptive_geometry import estimate_page_geometry, median_pitch_pt, source_gap_pt
 from src.reconstruction.omml_math import (
     latex_to_omml,
     latex_to_linear_text,
@@ -109,6 +110,8 @@ class RebuildConfig:
     normalize_content_geometry: bool = True
     preserve_header_top_gap: bool = True
     enable_body_column_bands: bool = True
+    # V21: source-page mapping, source row pitch and minimum table row heights.
+    enable_adaptive_page_geometry: bool = True
 
     # =========================================================
     # TABLE
@@ -162,6 +165,11 @@ class AbsoluteDocxRebuilder:
         self._header_gutter = None
         self._font_measure_cache = {}
         self.structure_report = []
+        self.geometry_report = {}
+        self._page_geometry = None
+        self._flow_prev_bottom = None
+        self._adaptive_body_pt = None
+        self._adaptive_pitch = None
 
         # Equation backend mặc định là parser OMML nội bộ: không cần cài
         # Microsoft Word/Office và không cần MML2OMML.XSL trên máy chạy app.
@@ -242,6 +250,17 @@ class AbsoluteDocxRebuilder:
             and (g:=self._line_geometry.get(id(i))) and g.get("glyph_height")
         ]
         self._reference_text_height_px = float(median(body_heights)) if len(body_heights)>=3 else None
+        self._page_geometry = estimate_page_geometry(
+            items, self._line_geometry, self._img_w, self._img_h,
+            self.cfg.page_width_mm, self.cfg.page_height_mm,
+        ) if self.cfg.enable_adaptive_page_geometry else None
+        self._flow_prev_bottom = None
+        self._adaptive_body_pt = None
+        self._adaptive_pitch = None
+        self.geometry_report = {"enabled": bool(self._page_geometry)}
+        if self._page_geometry:
+            self.geometry_report.update(self._page_geometry.as_dict())
+            self._estimate_adaptive_typography(items)
         doc = Document()
         self._setup_page(doc)
         self._setup_default_font(doc)
@@ -257,9 +276,14 @@ class AbsoluteDocxRebuilder:
                 left_items, right_items = header_items
                 if self.cfg.preserve_header_top_gap:
                     top_y=min(i.bbox[1] for i in left_items+right_items)
-                    gap=top_y/self._img_h*self.cfg.page_height_mm*72/25.4-self.cfg.margin_top_mm*72/25.4
+                    if self._page_geometry:
+                        gap=self._flow_gap(left_items+right_items)
+                    else:
+                        gap=top_y/self._img_h*self.cfg.page_height_mm*72/25.4-self.cfg.margin_top_mm*72/25.4
                     self._add_vertical_gap(doc,min(24.,max(0.,gap)))
                 self._render_two_column_header(doc, image, left_items, right_items)
+                if self._page_geometry:
+                    self._advance_flow(left_items+right_items)
                 self.render_order.extend(left_items + right_items)
                 for item in left_items + right_items:
                     consumed_ids.add(id(item))
@@ -303,12 +327,16 @@ class AbsoluteDocxRebuilder:
         flush_run()
         for group in groups:
             if isinstance(group,ColumnBand):
-                if self.render_order:
+                if self._page_geometry:
+                    self._add_vertical_gap(doc,self._flow_gap(group.items))
+                elif self.render_order:
                     previous_y=max(i.bbox[3] for i in self.render_order)
                     gap=group.bbox[1]-previous_y
                     if gap>4:
                         self._add_vertical_gap(doc,min(20.,max(0.,self._dy_pt(gap)*.7)))
                 self._render_body_columns(doc,image,group)
+                if self._page_geometry:
+                    self._advance_flow(group.items)
                 self.render_order.extend(group.items)
                 self.structure_report.append({"kind":"body_columns","bbox":group.bbox,
                                               "gutter":group.gutter,"columns":[len(group.left),len(group.right)]})
@@ -329,10 +357,13 @@ class AbsoluteDocxRebuilder:
             elif item.kind == "image":
                 self._render_image_block(doc, image, item)
                 self.structure_report.append({"kind":"image","bbox":item.bbox})
+            if self._page_geometry:
+                self._advance_flow(group)
         if footer_group is not None:
             first_y=min(i.bbox[1] for i in footer_group[0]+footer_group[1])
             last_y=max((i.bbox[3] for i in body_items),default=first_y)
-            self._add_vertical_gap(doc,min(24.,max(4.,self._dy_pt(first_y-last_y))))
+            self._add_vertical_gap(doc,self._flow_gap(footer_group[0]+footer_group[1]) if self._page_geometry
+                                   else min(24.,max(4.,self._dy_pt(first_y-last_y))))
             self._render_two_column_footer(doc,image,*footer_group)
             self.render_order.extend(footer_group[0]+footer_group[1])
             self.structure_report.append({"kind":"footer","columns":[len(footer_group[0]),len(footer_group[1])]})
@@ -344,10 +375,11 @@ class AbsoluteDocxRebuilder:
         section = doc.sections[0]
         section.page_width = Mm(self.cfg.page_width_mm)
         section.page_height = Mm(self.cfg.page_height_mm)
-        section.left_margin = Mm(self.cfg.margin_left_mm)
-        section.right_margin = Mm(self.cfg.margin_right_mm)
-        section.top_margin = Mm(self.cfg.margin_top_mm)
-        section.bottom_margin = Mm(self.cfg.margin_bottom_mm)
+        geom=self._page_geometry
+        section.left_margin = Mm(geom.margin_left_mm if geom else self.cfg.margin_left_mm)
+        section.right_margin = Mm(geom.margin_right_mm if geom else self.cfg.margin_right_mm)
+        section.top_margin = Mm(geom.margin_top_mm if geom else self.cfg.margin_top_mm)
+        section.bottom_margin = Mm(geom.margin_bottom_mm if geom else self.cfg.margin_bottom_mm)
 
         content_w_tw = section.page_width.twips - section.left_margin.twips - section.right_margin.twips
         content_h_tw = section.page_height.twips - section.top_margin.twips - section.bottom_margin.twips
@@ -357,7 +389,14 @@ class AbsoluteDocxRebuilder:
         sy = content_h_tw / max(1, self._img_h)
         # Content mapping uses the known printable width once. The old
         # image-to-content mapping applied page margins a second time.
-        if self.cfg.normalize_content_geometry:
+        if geom:
+            # Image coordinates describe the full page, including its margins.
+            self._sx,self._sy=geom.sx_pt*20,geom.sy_pt*20
+            self._ox=-section.left_margin.twips
+            self._oy=-section.top_margin.twips
+            self._source_left=section.left_margin.twips/self._sx
+            self._source_right=(section.left_margin.twips+content_w_tw)/self._sx
+        elif self.cfg.normalize_content_geometry:
             self._sx,self._sy=sx,sy
             self._ox=-self._source_left*sx
             self._oy=0.
@@ -779,6 +818,54 @@ class AbsoluteDocxRebuilder:
         p.paragraph_format.space_after=Pt(points)
         p.add_run("\u00a0").font.size=Pt(1)
 
+    def _body_pt(self):
+        return self._adaptive_body_pt if self._adaptive_body_pt is not None else self.cfg.body_font_pt
+
+    def _estimate_adaptive_typography(self,items):
+        sizes=[]
+        for item in items:
+            if not plain_line(item):
+                continue
+            text=self._item_plain_text(item)
+            g=self._line_geometry.get(id(item),{})
+            if len(text)<25 or not g.get("glyph_height"):
+                continue
+            b=g["bbox"]
+            if b[2]-b[0] < self._img_w*.4:
+                continue
+            unit=self._measure_text_units(text)
+            if unit:
+                size=(b[2]-b[0])*self._page_geometry.sx_pt/unit
+                if 7<=size<=22:
+                    sizes.append(size)
+        self._adaptive_body_pt=max(9.5,min(16.,float(median(sizes))*0.98)) if len(sizes)>=4 else self.cfg.body_font_pt
+        # Median pitch within reliable same-region runs; cross-group gaps excluded.
+        from src.reconstruction.document_structure import region_key
+        gaps=[]
+        for a,b in zip(items,items[1:]):
+            if plain_line(a) and plain_line(b) and region_key(a) is not None and region_key(a)==region_key(b):
+                d=(self._geom(b)[1]-self._geom(a)[1])*self._page_geometry.sy_pt
+                if self._adaptive_body_pt*.84<=d<=self._adaptive_body_pt*1.9:
+                    gaps.append(d)
+        self._adaptive_pitch=max(self._adaptive_body_pt*1.06,min(self._adaptive_body_pt*1.8,
+            float(median(gaps)) if gaps else self._adaptive_body_pt*1.22))
+        self.geometry_report.update(body_font_pt=self._adaptive_body_pt,body_pitch_pt=self._adaptive_pitch,
+                                    font_evidence_lines=len(sizes),pitch_evidence=len(gaps))
+
+    def _flow_gap(self,items):
+        top=min(self._geom(i)[1] for i in items)
+        return source_gap_pt(top,self._flow_prev_bottom,self._page_geometry.sy_pt,
+                             self._page_geometry.margin_top_mm,self._body_pt())
+
+    def _advance_flow(self,items):
+        bottom=max(self._geom(i)[3] for i in items)
+        self._flow_prev_bottom=bottom if self._flow_prev_bottom is None else max(bottom,self._flow_prev_bottom)
+
+    def _apply_source_pitch(self,p,group,font):
+        pitch=median_pitch_pt([self._geom(i) for i in group],self._page_geometry.sy_pt,font,self._adaptive_pitch)
+        p.paragraph_format.line_spacing=Pt(pitch)
+        p.paragraph_format.line_spacing_rule=WD_LINE_SPACING.AT_LEAST
+
     def _render_body_paragraph(self,doc,image,group):
         p=doc.add_paragraph()
         self._reset_paragraph(p)
@@ -793,14 +880,33 @@ class AbsoluteDocxRebuilder:
         p.paragraph_format.right_indent=Twips(right_tw)
         first_indent=max(0.,min(.12*self._img_w,geoms[0][0]-local_left))
         p.paragraph_format.first_line_indent=Twips(self._dx_tw(first_indent))
-        p.paragraph_format.space_before=Pt(min(10.,max(3.,self._dy_pt(group[0].gap_before_px)*.8)))
-        p.paragraph_format.line_spacing=self.cfg.paragraph_line_spacing_multiple
+        font=self._body_pt()
+        if self._page_geometry:
+            # Keep physical source rows inside ONE editable paragraph. Soft breaks,
+            # rather than rewrapping into fewer lines, preserve row order and height.
+            # Keep a small width reserve against renderer/font substitution.
+            right_tw=max(0,right_tw-60)
+            p.paragraph_format.right_indent=Twips(right_tw)
+            p.alignment=WD_ALIGN_PARAGRAPH.LEFT
+            room=max(1.,(self._content_width_tw-left_tw-right_tw)/20)
+            font=min([font]+[self._fit_text_pt(self._item_plain_text(item),font,
+                max(1.,room-(self._dx_tw(first_indent)/20 if idx==0 else 0.)),min_pt=9.5)
+                for idx,item in enumerate(group)])
+            self._apply_source_pitch(p,group,font)
+            p.paragraph_format.space_before=Pt(self._flow_gap(group))
+        else:
+            p.paragraph_format.space_before=Pt(min(10.,max(3.,self._dy_pt(group[0].gap_before_px)*.8)))
+            p.paragraph_format.line_spacing=self.cfg.paragraph_line_spacing_multiple
         for idx,item in enumerate(group):
             if idx:
-                r=p.add_run(" ")
-                r.font.size=Pt(self.cfg.body_font_pt)
+                r=p.add_run()
+                r.font.size=Pt(font)
+                if self._page_geometry:
+                    r.add_break(WD_BREAK.LINE)
+                else:
+                    r.text=" "
             self._render_blocks_into_paragraph(p,image,item.line.blocks,item.bbox[0],True,
-                                              font_override=self.cfg.body_font_pt)
+                                              font_override=font)
 
     def _render_line(self, doc: Document, image: np.ndarray, item: LayoutItem) -> None:
         if not item.line or not item.line.blocks: return
@@ -817,9 +923,24 @@ class AbsoluteDocxRebuilder:
             p.paragraph_format.space_before=Pt(min(14.,max(0.,self._dy_pt(item.gap_before_px)*.7)))
         has_text=all(b.kind=="text" for b in item.line.blocks)
         # Never estimate body font from padded/merged OCR row height.
-        font=self.cfg.body_font_pt if plain_line(item) else None
+        font=self._body_pt() if plain_line(item) else None
         if has_text and font is None and len({b.label for b in item.line.blocks})==1:
             font=self._font_size_for_label(item.line.blocks[0].label)
+        if self._page_geometry:
+            p.paragraph_format.space_before=Pt(self._flow_gap([item]))
+            if has_text:
+                fs=font or self._body_pt()
+                text=self._item_plain_text(item)
+                unit=self._measure_text_units(text,bold=any(b.label in self.cfg.bold_labels for b in item.line.blocks))
+                # Infer heading size from actual source width, never from padded row height.
+                if unit and not plain_line(item):
+                    fs=max(fs*.85,min(fs*1.25,(bbox[2]-bbox[0])*self._page_geometry.sx_pt/unit))
+                font=self._fit_text_pt(text,fs,max(1.,(self._content_width_tw-self._x_tw(snapped_x))/20),
+                                       bold=any(b.label in self.cfg.bold_labels for b in item.line.blocks),min_pt=9.5)
+                self._apply_source_pitch(p,[item],font)
+                if any(b.label=="doc_title" for b in item.line.blocks) and abs((bbox[0]+bbox[2])/2-self._img_w/2)<self._img_w*.08:
+                    p.paragraph_format.left_indent=Twips(0)
+                    p.alignment=WD_ALIGN_PARAGRAPH.CENTER
         self._render_blocks_into_paragraph(p,image,item.line.blocks,raw_x1,False,font_override=font)
 
     def _render_blocks_into_paragraph(self, p, image: np.ndarray, blocks: list[InlineBlock], line_x1: float, ignore_horizontal_position: bool, font_override=None) -> None:
@@ -879,7 +1000,7 @@ class AbsoluteDocxRebuilder:
     def _render_image_block(self, doc: Document, image: np.ndarray, item: LayoutItem) -> None:
         p = doc.add_paragraph()
         self._reset_paragraph(p)
-        p.paragraph_format.space_before = Pt(6.0)
+        p.paragraph_format.space_before = Pt(self._flow_gap([item]) if self._page_geometry else 6.0)
         
         snapped_x = self._get_snapped_x(item.bbox[0])
         left=self._x_tw(snapped_x)
@@ -915,13 +1036,13 @@ class AbsoluteDocxRebuilder:
         )
         return True
 
-    def _fit_text_pt(self,text,font_pt,available_pt,bold=False,min_pt=10.0):
+    def _measure_text_units(self,text,bold=False):
         """Fit a short source line without forcing text into an exact-height box.
         Use available fonts for width estimation, not a hard-coded character count.
         If metrics are unavailable, ordinary Word wrapping remains the fallback.
         """
-        if not text or available_pt<=0:
-            return font_pt
+        if not text:
+            return None
         try:
             from PIL import ImageFont
             import os
@@ -947,14 +1068,20 @@ class AbsoluteDocxRebuilder:
                 self._font_measure_cache[key]=font
             font=self._font_measure_cache[key]
             if font is None:
-                return font_pt
+                return None
             length=max(font.getlength(t) for t in text.splitlines())/100.0
             if length<=0:
-                return font_pt
-            fitted=min(font_pt,available_pt/(length*1.03))
-            return min(font_pt,max(min_pt,int(fitted*2)/2))
+                return None
+            return length
         except Exception:
+            return None
+
+    def _fit_text_pt(self,text,font_pt,available_pt,bold=False,min_pt=10.0):
+        length=self._measure_text_units(text,bold)
+        if not length or available_pt<=0:
             return font_pt
+        fitted=min(font_pt,available_pt/(length*1.03))
+        return min(font_pt,max(min_pt,int(fitted*2)/2))
 
     def _render_table(self, doc: Document, image: np.ndarray, item: LayoutItem) -> None:
         structure = (item.source or {}).get("table") or {}
@@ -965,7 +1092,8 @@ class AbsoluteDocxRebuilder:
 
         # Do not insert a full-sized default paragraph before a table.
         # Source gap is represented by a compact spacer only.
-        self._add_vertical_gap(doc,min(7.,max(2.,self._dy_pt(item.gap_before_px)*.45)))
+        self._add_vertical_gap(doc,self._flow_gap([item]) if self._page_geometry
+                               else min(7.,max(2.,self._dy_pt(item.gap_before_px)*.45)))
         table = doc.add_table(rows=rows, cols=cols)
         table.autofit = False
         self._set_table_layout_fixed(table)
@@ -983,6 +1111,11 @@ class AbsoluteDocxRebuilder:
 
         cells = structure.get("cells") or []
         x_edges, y_edges = self._infer_grid_edges(item.bbox, rows, cols, cells)
+        if self._page_geometry and structure.get("span_reliable") and all(b>a for a,b in zip(y_edges,y_edges[1:])):
+            for r,(y0,y1) in enumerate(zip(y_edges,y_edges[1:])):
+                # Row height is a minimum, never exact; content may expand.
+                table.rows[r].height=Twips(max(1,self._dy_tw((y1-y0)*.96)))
+                table.rows[r].height_rule=WD_ROW_HEIGHT_RULE.AT_LEAST
 
         # Set tblGrid AND every cell before merging. Word otherwise sees
         # the default equal-width grid and can undo the detected proportions.

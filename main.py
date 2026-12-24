@@ -30,6 +30,8 @@ from src.core.layout_engine import refine_layout, sanitize_boxes, conflicting_vi
 from src.core.residual_recovery import recover_unassigned_text_lines
 from src.core.pipeline_safety import valid_bbox, run_diagnostic, write_debug_json
 from src.core.text_row_geometry import repair_merged_text_lines
+from src.core.sparse_cell import sparse_cell_crop
+from src.core.line_integrity import repair_detached_bands, repair_cell_splits, repair_tiled_rows
 from src.core.layout_cleanup import (
     effective_label,
     force_effective_labels,
@@ -55,7 +57,8 @@ TEXT_LABELS = {
     "formula_number",
 }
 
-PIPELINE_PATCH_VERSION = "V20-runtime-safety"
+PIPELINE_PATCH_VERSION = "V22-line-integrity"
+ENABLE_LINE_INTEGRITY = True  # Set False to use the V21 line-routing baseline.
 
 
 
@@ -1474,8 +1477,14 @@ def read_cell(
     y1, y2 = max(0, y1), min(h, y2)
     cell_bbox = [x1, y1, x2, y2]
 
-    if x2 <= x1 or y2 <= y1 or not has_ink(image, cell_bbox):
+    if x2 <= x1 or y2 <= y1:
         return {"text": "", "lines": []}
+    sparse_bbox = None
+    if not has_ink(image, cell_bbox):
+        sparse_bbox = sparse_cell_crop(image, cell_bbox)
+        if sparse_bbox is None:
+            return {"text": "", "lines": []}
+        print(f"  [SPARSE CELL OCR] cell={cell_bbox} crop={sparse_bbox}")
 
     # Bordered table: analyzer đã pad 3 px, nhưng ảnh chụp có border dày/xiên.
     # Thu thêm 4 px giúp splitter/VietOCR không hallucinate từ đường kẻ.
@@ -1486,7 +1495,22 @@ def read_cell(
     # Tách dòng trên ảnh dành cho text để fraction/superscript không tạo line giả.
     # V9: never split a table cell on the globally masked image.
     split_image = image
-    lines = splitter.split_block(split_image, ocr_bbox) or [ocr_bbox]
+    # The sparse rescue identified one coherent ink band. Avoid splitting
+    # tiny unit/symbol/diacritics again before the ordinary mixed OCR router.
+    lines = [sparse_bbox] if sparse_bbox is not None else (splitter.split_block(split_image, ocr_bbox) or [ocr_bbox])
+    if sparse_bbox is not None:
+        ocr_bbox = sparse_bbox
+    cell_repairs = []
+    # V22: join a narrow run only when its source strokes cross the cut.
+    # Formula cells and V21 sparse cells keep their previous routing.
+    if (sparse_bbox is None and len(lines) == 2 and ENABLE_LINE_INTEGRITY
+            and not any(overlap_ratio(cell_bbox, fb) > 0 for fb in (formula_boxes or []))):
+        try:
+            lines, cell_repairs = repair_cell_splits(image, lines, ocr_bbox)
+        except Exception as exc:
+            print(f"  [V22 GEOMETRY FALLBACK] cell={cell_bbox}: {type(exc).__name__}: {exc}")
+        for evt in cell_repairs:
+            print(f"  [V22 CELL GLYPH] {evt['inputs']} -> {evt['output']}")
     lines = [
         [int(v) for v in line]
         for line in lines
@@ -1538,6 +1562,16 @@ def read_cell(
             )
         if result["text"] or result["segments"]:
             line_results.append(result)
+        elif cell_repairs and not line_formula_boxes:
+            # If the full glyph crop returns nothing, retain the V21 path.
+            for original in cell_repairs[0]["inputs"]:
+                fallback = read_mixed_line(
+                    image=image, line_bbox=original, ocr_reader=ocr_reader,
+                    formula_recognizer=formula_recognizer, formula_boxes=[],
+                    cell_bbox=cell_bbox, text_ocr_image=image, formula_cache=formula_cache)
+                if fallback["text"] or fallback["segments"]:
+                    line_results.append(fallback)
+            cell_repairs[0]["fallback_used"] = True
 
     # Formula-only line có thể biến mất khỏi TextLineSplitter vì ảnh split đã mask formula.
     # Bảo đảm mọi formula có tâm trong cell đều xuất hiện ít nhất một lần.
@@ -1581,6 +1615,7 @@ def read_cell(
     return {
         "text": "\n".join(line["text"] for line in line_results if line["text"]),
         "lines": line_results,
+        **({"line_integrity": cell_repairs} if cell_repairs else {}),
     }
 
 
@@ -1637,6 +1672,7 @@ def process_table(
             "coordinate": gb,
             "text": cell_content["text"],
             "lines": cell_content["lines"],
+            **({"line_integrity": cell_content["line_integrity"]} if cell_content.get("line_integrity") else {}),
         })
 
     return {
@@ -1865,6 +1901,61 @@ def draw_result(image, boxes, output_path):
         raise IOError(f"Cannot write OCR debug image: {output_path}")
 
 
+def prepare_text_line_plan(image, layout_boxes, formula_boxes, splitter, *, same_layout_coordinates=True):
+    """Split regions once; repair source crops before AI batching / VietOCR."""
+    plans = {}
+    old_repairs, integrity = [], []
+    fallbacks = {}
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    for region, box in enumerate(layout_boxes, 1):
+        if effective_label(box) not in TEXT_LABELS:
+            continue
+        coords = box["coordinate"]
+        lines = splitter.split_block(image, coords) or [coords]
+        lines = [[int(v) for v in line] for line in lines]
+        # Keep the established formula routing, including the tall-row repair.
+        if not any(bbox_center_inside(fb, coords) or overlap_ratio(coords, fb) > .05 for fb in formula_boxes):
+            lines, repairs = repair_merged_text_lines(image, lines)
+            old_repairs.extend({"region_id": region, "parent_bbox": list(coords), **r} for r in repairs)
+            if ENABLE_LINE_INTEGRITY:
+                try:
+                    lines, repairs = repair_detached_bands(gray, lines)
+                except Exception as exc:
+                    print(f"  [V22 GEOMETRY FALLBACK] region={region}: {type(exc).__name__}: {exc}")
+                    repairs = []
+                for evt in repairs:
+                    integrity.append({"region_id": region, **evt})
+                    fallbacks[(region, tuple(evt["output"]))] = evt["fallback"]
+        plans[region] = lines
+    # tile_bbox is in layout-image coordinates: do not use seam geometry with
+    # a separately resized legacy layout preprocessing path.
+    if ENABLE_LINE_INTEGRITY and same_layout_coordinates:
+        try:
+            plans, events, tile_fallbacks = repair_tiled_rows(gray, layout_boxes, plans, formula_boxes)
+        except Exception as exc:
+            print(f"  [V22 GEOMETRY FALLBACK] tile plan: {type(exc).__name__}: {exc}")
+            events, tile_fallbacks = [], {}
+        for key, parts in tile_fallbacks.items():
+            expanded = []
+            for part in parts:
+                expanded.extend(fallbacks.get((key[0], tuple(part)), [part]))
+            fallbacks[key] = expanded
+        integrity.extend(events)
+    return plans, old_repairs, integrity, fallbacks
+
+
+def retry_integrity_crop(image, line, parts, ocr_reader):
+    """An empty repaired crop must not silently delete the original text."""
+    segments = []
+    for part in sorted(parts, key=lambda b: (b[0], b[1])):
+        if not has_ink(image, part):
+            continue
+        value = ocr_reader.read_line(image, part)
+        if value and value.strip():
+            segments.append({"type": "text", "coordinate": list(part), "text": value.strip()})
+    return {"coordinate": list(line), "text": _compose_segments_text(segments), "segments": segments}
+
+
 def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                          table_analyzer, image_path, output_dir,
                          layout_preprocessor=None, document_preprocessor=None):
@@ -2046,7 +2137,11 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
 
     final_boxes, table_regions = [], []
     visual_owned_lines = []
-    merged_row_repairs = []
+    text_plan, merged_row_repairs, line_integrity_events, integrity_fallbacks = prepare_text_line_plan(
+        image, layout_boxes, formula_boxes, splitter,
+        same_layout_coordinates=(image.shape[:2] == layout_input.shape[:2]))
+    for evt in line_integrity_events:
+        print(f"  [V22 LINE INTEGRITY] {evt['kind']} {evt['inputs']} -> {evt['output']}")
     deferred_formula_regions = []
     formula_ocr_cache = {}
     captured_formula_boxes = []
@@ -2077,15 +2172,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             # V9: split every text block on the untouched working image.
             # Global formula masking was deleting neighbouring punctuation/text
             # and creating artificial blank bands that became OCR hallucinations.
-            split_source = image
-
-            lines = splitter.split_block(split_source, coords) or [coords]
-            lines = [[int(v) for v in line] for line in lines]
-            # Only text-only regions: keep the established mixed math/table
-            # routing unchanged. Use a second pass for suspiciously tall rows.
-            if not any(bbox_center_inside(fb, coords) or overlap_ratio(coords, fb) > .05 for fb in formula_boxes):
-                lines, repairs = repair_merged_text_lines(image, lines)
-                merged_row_repairs.extend({"region_id":region_index,"parent_bbox":list(coords),**r} for r in repairs)
+            lines = text_plan.get(region_index, [])
             # Images (including seals) own their pixels; suppress only a line
             # that is nearly fully inside an image, never merely intersects it.
             safe_lines = []
@@ -2161,6 +2248,12 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                         formula_cache=formula_ocr_cache,
                     )
 
+                original_parts = integrity_fallbacks.get((region_index, tuple(line)))
+                if original_parts and not mixed.get("text") and not mixed.get("segments") and not line_formula_boxes:
+                    mixed = retry_integrity_crop(image, line, original_parts, ocr_reader)
+                    line_integrity_events.append({"kind": "empty_crop_fallback", "region_id": region_index,
+                                                  "inputs": original_parts, "output": list(line),
+                                                  "recovered": bool(mixed.get("text"))})
                 # Title là nội dung quan trọng: nếu mixed pipeline trả rỗng,
                 # thử VietOCR trực tiếp trên line crop (vẫn là ảnh đã mask formula).
                 if (
@@ -2351,6 +2444,15 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         image, final_boxes, ocr_reader, layout_boxes, report=recovery_report)
     write_debug_json(output_dir / "residual_recovery_report.json", recovery_report)
     write_debug_json(output_dir / "merged_row_repairs.json", merged_row_repairs)
+    cell_integrity_events = [
+        {"table_bbox": b["coordinate"], "row": cell["row"], "col": cell["col"], **evt}
+        for b in final_boxes for cell in (b.get("table") or {}).get("cells", [])
+        for evt in cell.get("line_integrity", [])
+    ]
+    write_debug_json(output_dir / "line_integrity_report.json", {
+        "enabled": ENABLE_LINE_INTEGRITY, "text_repairs": line_integrity_events,
+        "cell_repairs": cell_integrity_events,
+    })
     write_debug_json(output_dir / "visual_owned_lines.json", visual_owned_lines)
     print(f"  [RESIDUAL RECOVERY] accepted={len(recovered_lines)}")
     if recovered_lines:
@@ -2403,6 +2505,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         layout_debug_path=output_dir / "document_layout.json",
     )
     write_debug_json(output_dir / "document_structure.json", rebuilder.structure_report)
+    write_debug_json(output_dir / "page_geometry.json", rebuilder.geometry_report)
     order_boxes = [{"coordinate":item.bbox,"normalized_label":item.kind}
                    for item in rebuilder.render_order]
     run_diagnostic("04_reading_order.png", write_layout_diagnostics, image, order_boxes, output_dir / "04_reading_order.png", numbered=True)
