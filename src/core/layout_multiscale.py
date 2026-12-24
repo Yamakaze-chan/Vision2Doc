@@ -1,5 +1,5 @@
 from pathlib import Path
-import json
+from src.core.pipeline_safety import write_debug_json
 
 import cv2
 import numpy as np
@@ -361,9 +361,6 @@ def predict_layout_multiscale(
         "passes": pass_report,
     }
 
-    (debug_dir / "multiscale_report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    write_debug_json(debug_dir / "multiscale_report.json", report)
 
     return all_boxes

@@ -19,7 +19,7 @@ def main():
     image = cv2.imdecode(np.fromfile(args.debug_dir / "01_preprocessed.png", dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         parser.error("Cannot decode 01_preprocessed.png")
-    output = args.output or args.debug_dir / "rebuild_v16.docx"
+    output = args.output or args.debug_dir / "rebuild_v19.docx"
     if output.exists():
         parser.error(f"Output already exists: {output}; specify a new --output")
     output.parent.mkdir(parents=True, exist_ok=True)

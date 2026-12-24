@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
-import json
+from src.core.pipeline_safety import write_debug_json
 from src.core.layout_cleanup import effective_label
 
 
@@ -140,8 +140,7 @@ class DocumentLayout:
         }
 
     def save_debug_json(self, path: str) -> None:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+        write_debug_json(path, self.to_dict())
 
 
 class CoordinateLayoutBuilder:

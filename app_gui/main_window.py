@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from copy import deepcopy
@@ -1680,13 +1681,16 @@ class MainWindow(ctk.CTkFrame):
                 self._post("status", f"Đang xử lý {image_path.name} ({index}/{total})", base)
                 self._post("item", image_path, "Đang xử lý", "—", None)
                 started = time.perf_counter()
+                out_dir = output_root / image_path.stem
+                preprocess_cfg = {}
                 try:
-                    out_dir = output_root / image_path.stem
                     preprocess_cfg = deepcopy(
                         self._run_preprocess_overrides.get(
                             image_path, self._run_preprocess_settings
                         )
                     )
+                    if not isinstance(preprocess_cfg, dict):
+                        raise ValueError("Cấu hình chuẩn hóa ảnh không hợp lệ")
                     print(
                         f"[APP] Preprocess: {preprocess_cfg.get('mode', 'auto')}"
                         + (" (per-image)" if image_path in self._run_preprocess_overrides else "")
@@ -1710,15 +1714,22 @@ class MainWindow(ctk.CTkFrame):
                     self._record_conversion_history(image_path, "Hoàn tất", docx, elapsed, "")
                     self._post("debug", f"✓ {image_path.name} -> {docx} ({elapsed:.2f}s)")
                 except Exception as exc:
-                    error = str(exc)
+                    elapsed = time.perf_counter() - started
+                    error = str(exc) or type(exc).__name__
                     failures.append((image_path, error))
-                    if (out_dir / "preprocess_info.json").exists():
-                        self._post(
-                            "preprocess_state", image_path,
-                            self._completed_preprocess_label(out_dir, preprocess_cfg),
-                        )
-                    elif str(preprocess_cfg.get("mode", "auto") or "auto").lower() != "off":
-                        self._post("preprocess_state", image_path, "⚠ Chưa hoàn tất")
+                    # Preserve the original traceback before any status/history updates.
+                    print(traceback.format_exc())
+                    try:
+                        cfg = preprocess_cfg if isinstance(preprocess_cfg, dict) else {}
+                        if (out_dir / "preprocess_info.json").exists():
+                            self._post(
+                                "preprocess_state", image_path,
+                                self._completed_preprocess_label(out_dir, cfg),
+                            )
+                        elif str(cfg.get("mode", "auto") or "auto").lower() != "off":
+                            self._post("preprocess_state", image_path, "⚠ Chưa hoàn tất")
+                    except Exception as status_exc:
+                        print(f"[APP] Không thể cập nhật trạng thái chuẩn hóa: {status_exc}")
                     self._post("item", image_path, "Lỗi", error[:55], None)
                     self._record_conversion_history(image_path, "Lỗi", None, elapsed, error)
                     self._post("debug", f"✗ {image_path.name}: {exc}")

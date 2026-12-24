@@ -1,4 +1,3 @@
-import json
 import re
 import sys
 import time
@@ -29,6 +28,7 @@ from src.preprocessing import (
 from src.core.layout_multiscale import predict_layout_multiscale
 from src.core.layout_engine import refine_layout, sanitize_boxes, conflicting_visual_owner, write_layout_diagnostics
 from src.core.residual_recovery import recover_unassigned_text_lines
+from src.core.pipeline_safety import valid_bbox, run_diagnostic, write_debug_json
 from src.core.text_row_geometry import repair_merged_text_lines
 from src.core.layout_cleanup import (
     effective_label,
@@ -55,7 +55,7 @@ TEXT_LABELS = {
     "formula_number",
 }
 
-PIPELINE_PATCH_VERSION = "V16-layout-phase2"
+PIPELINE_PATCH_VERSION = "V20-runtime-safety"
 
 
 
@@ -1596,7 +1596,10 @@ def process_table(
     text_ocr_image=None,
     formula_cache=None,
 ):
-    tx1, ty1, tx2, ty2 = map(int, bbox)
+    table_bounds = valid_bbox(bbox, image.shape[1], image.shape[0])
+    if table_bounds is None:
+        raise ValueError(f"Table bbox không hợp lệ: {bbox}")
+    tx1, ty1, tx2, ty2 = table_bounds
     table_img = image[ty1:ty2, tx1:tx2].copy()
     if table_img.size == 0:
         raise ValueError("Table bbox rỗng")
@@ -1611,7 +1614,10 @@ def process_table(
     cells = []
 
     for cell in result["cells"]:
-        x1, y1, x2, y2 = map(int, cell.bbox)
+        local = valid_bbox(cell.bbox, table_img.shape[1], table_img.shape[0])
+        if local is None:
+            raise ValueError(f"Invalid table cell r{cell.row} c{cell.col}: {cell.bbox}")
+        x1, y1, x2, y2 = local
         gb = [tx1+x1, ty1+y1, tx1+x2, ty1+y2]
         cell_content = read_cell(
             image=image,
@@ -1715,7 +1721,11 @@ def print_table(table, index):
 
 def save_table_preview(image, table_bbox, table, path):
     """Ảnh bảng riêng: bên trái cell, bên phải OCR để dễ kiểm tra."""
-    tx1, ty1, tx2, ty2 = map(int, table_bbox)
+    bounds = valid_bbox(table_bbox, image.shape[1], image.shape[0])
+    if bounds is None:
+        print(f"  [DEBUG WARNING] invalid table preview bbox: {table_bbox}")
+        return
+    tx1, ty1, tx2, ty2 = bounds
     crop = image[ty1:ty2, tx1:tx2]
     if crop.size == 0:
         return
@@ -1734,7 +1744,11 @@ def save_table_preview(image, table_bbox, table, path):
     draw = ImageDraw.Draw(canvas)
 
     for c in table["cells"]:
-        x1, y1, x2, y2 = c["coordinate"]
+        bounds = valid_bbox(c.get("coordinate"), image.shape[1], image.shape[0])
+        if bounds is None:
+            print(f"  [DEBUG WARNING] invalid preview cell bbox: {c.get('coordinate')}")
+            continue
+        x1, y1, x2, y2 = bounds
         box = [
             int((x1-tx1)*scale), int((y1-ty1)*scale),
             int((x2-tx1)*scale), int((y2-ty1)*scale),
@@ -1773,8 +1787,9 @@ def draw_result(image, boxes, output_path):
     font = get_font(13)
 
     for box in boxes:
-        bbox = box.get("coordinate")
-        if not bbox:
+        bbox = valid_bbox(box.get("coordinate"), image.shape[1], image.shape[0])
+        if bbox is None:
+            print(f"  [DEBUG WARNING] invalid outer bbox: {box.get('coordinate')}")
             continue
 
         x1, y1, x2, y2 = map(int, bbox)
@@ -1806,8 +1821,9 @@ def draw_result(image, boxes, output_path):
         )
 
         for seg in box.get("segments", []):
-            sb = seg.get("coordinate")
-            if not sb:
+            sb = valid_bbox(seg.get("coordinate"), image.shape[1], image.shape[0])
+            if sb is None:
+                print(f"  [DEBUG WARNING] invalid segment bbox: {seg.get('coordinate')}")
                 continue
 
             stype = str(seg.get("type") or "").lower()
@@ -1831,17 +1847,22 @@ def draw_result(image, boxes, output_path):
         table = box.get("table")
         if table:
             for c in table.get("cells", []):
-                cx1, cy1, cx2, cy2 = map(int, c["coordinate"])
+                cb = valid_bbox(c.get("coordinate"), image.shape[1], image.shape[0])
+                if cb is None:
+                    print(f"  [DEBUG WARNING] invalid cell bbox: {c.get('coordinate')}")
+                    continue
+                cx1, cy1, cx2, cy2 = cb
                 draw.rectangle(
                     [cx1, cy1, cx2, cy2],
                     outline=(0, 120, 255),
                     width=1,
                 )
 
-    cv2.imwrite(
+    if not cv2.imwrite(
         str(output_path),
         cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR),
-    )
+    ):
+        raise IOError(f"Cannot write OCR debug image: {output_path}")
 
 
 def process_single_image(model, splitter, ocr_reader, formula_recognizer,
@@ -1878,7 +1899,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             f"  [DOCUMENT PREPROCESS] mode={processed.info.get('mode')} "
             f"steps={processed.info.get('steps', [])}"
         )
-        cv2.imwrite(str(output_dir / "document_preprocessed.png"), image)
+        run_diagnostic("document_preprocessed.png", cv2.imwrite, str(output_dir / "document_preprocessed.png"), image)
     else:
         image = source_image.copy()
         print("  [DOCUMENT PREPROCESS] disabled")
@@ -1914,10 +1935,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             "overlap": LAYOUT_TILE_OVERLAP,
         },
     })
-    (output_dir / "preprocess_info.json").write_text(
-        json.dumps(preprocess_debug, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    write_debug_json(output_dir / "preprocess_info.json", preprocess_debug)
 
     if ENABLE_LAYOUT_MULTISCALE:
         raw_layout_boxes = predict_layout_multiscale(
@@ -1962,10 +1980,9 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                 })
 
     raw_layout_boxes, raw_invalid = sanitize_boxes(raw_layout_boxes, layout_input.shape)
-    (output_dir / "layout_boxes_raw.json").write_text(
-        json.dumps(raw_layout_boxes, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_layout_diagnostics(layout_input, raw_layout_boxes, output_dir / "02_layout_raw.png")
-    cv2.imwrite(str(output_dir / "01_preprocessed.png"), image)
+    write_debug_json(output_dir / "layout_boxes_raw.json", raw_layout_boxes)
+    run_diagnostic("02_layout_raw.png", write_layout_diagnostics, layout_input, raw_layout_boxes, output_dir / "02_layout_raw.png")
+    run_diagnostic("01_preprocessed.png", cv2.imwrite, str(output_dir / "01_preprocessed.png"), image)
 
     # raw_layout_boxes hiện ở hệ tọa độ layout_input.
     # Map về hệ tọa độ WORKING IMAGE (ảnh đã perspective/rotation/tone correction).
@@ -2007,8 +2024,8 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         ("layout_overlap_removed.json", cleanup["overlap_removed"]),
         ("layout_boxes_clean.json", layout_boxes),
     ):
-        (output_dir / filename).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_layout_diagnostics(image, layout_boxes, output_dir / "03_layout_refined.png")
+        write_debug_json(output_dir / filename, payload)
+    run_diagnostic("03_layout_refined.png", write_layout_diagnostics, image, layout_boxes, output_dir / "03_layout_refined.png")
 
     formula_boxes = filter_formula_detections(layout_boxes, image.shape)
     print(f"  [FORMULA ROUTER] usable={len(formula_boxes)}")
@@ -2025,7 +2042,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     )
 
     # Debug để quan sát vị trí formula detector; không phải nguồn OCR chính ở V9.
-    cv2.imwrite(str(output_dir / "text_ocr_masked.jpg"), text_ocr_image)
+    run_diagnostic("text_ocr_masked.jpg", cv2.imwrite, str(output_dir / "text_ocr_masked.jpg"), text_ocr_image)
 
     final_boxes, table_regions = [], []
     visual_owned_lines = []
@@ -2284,7 +2301,8 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                         if seg.get("type") == "formula" and seg.get("coordinate"):
                             captured_formula_boxes.append(seg["coordinate"])
 
-            save_table_preview(
+            run_diagnostic(
+                f"table_{i:02d}_preview.jpg", save_table_preview,
                 image, table["coordinate"], structure,
                 output_dir / f"table_{i:02d}_preview.jpg"
             )
@@ -2331,12 +2349,9 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     recovery_report = {}
     recovered_lines = recover_unassigned_text_lines(
         image, final_boxes, ocr_reader, layout_boxes, report=recovery_report)
-    (output_dir / "residual_recovery_report.json").write_text(
-        json.dumps(recovery_report, ensure_ascii=False, indent=2), encoding="utf-8")
-    (output_dir / "merged_row_repairs.json").write_text(
-        json.dumps(merged_row_repairs, ensure_ascii=False, indent=2), encoding="utf-8")
-    (output_dir / "visual_owned_lines.json").write_text(
-        json.dumps(visual_owned_lines, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_debug_json(output_dir / "residual_recovery_report.json", recovery_report)
+    write_debug_json(output_dir / "merged_row_repairs.json", merged_row_repairs)
+    write_debug_json(output_dir / "visual_owned_lines.json", visual_owned_lines)
     print(f"  [RESIDUAL RECOVERY] accepted={len(recovered_lines)}")
     if recovered_lines:
         final_boxes.extend(recovered_lines)
@@ -2351,20 +2366,14 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         f"after={len(final_boxes)} removed={len(final_line_removed)}"
     )
 
-    with open(output_dir / "final_line_overlap_removed.json", "w", encoding="utf-8") as f:
-        json.dump(final_line_removed, f, ensure_ascii=False, indent=2)
-
-    draw_result(image, final_boxes, output_dir / "visualized.jpg")
-    save_full_text_report(final_boxes, output_dir / "result_full.txt")
-
-    with open(output_dir / "result_split.json", "w", encoding="utf-8") as f:
-        json.dump({
-            "pipeline_patch": PIPELINE_PATCH_VERSION,
-            "splitter_patch": getattr(splitter, "PATCH_VERSION", "unknown"),
-            "text_ocr_engine": ocr_mode,
-            "input_path": str(image_path),
-            "boxes": final_boxes,
-        }, f, ensure_ascii=False, indent=4)
+    write_debug_json(output_dir / "final_line_overlap_removed.json", final_line_removed)
+    write_debug_json(output_dir / "result_split.json", {
+        "pipeline_patch": PIPELINE_PATCH_VERSION,
+        "splitter_patch": getattr(splitter, "PATCH_VERSION", "unknown"),
+        "text_ocr_engine": ocr_mode,
+        "input_path": str(image_path),
+        "boxes": final_boxes,
+    }, indent=4)
 
     # Sanity check trước khi dựng Word.
     doc_title_lines = [
@@ -2393,11 +2402,12 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         output_path=docx_path,
         layout_debug_path=output_dir / "document_layout.json",
     )
-    (output_dir / "document_structure.json").write_text(
-        json.dumps(rebuilder.structure_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_debug_json(output_dir / "document_structure.json", rebuilder.structure_report)
     order_boxes = [{"coordinate":item.bbox,"normalized_label":item.kind}
                    for item in rebuilder.render_order]
-    write_layout_diagnostics(image, order_boxes, output_dir / "04_reading_order.png", numbered=True)
+    run_diagnostic("04_reading_order.png", write_layout_diagnostics, image, order_boxes, output_dir / "04_reading_order.png", numbered=True)
+    run_diagnostic("visualized.jpg", draw_result, image, final_boxes, output_dir / "visualized.jpg")
+    run_diagnostic("result_full.txt", save_full_text_report, final_boxes, output_dir / "result_full.txt")
     print(f"  [DOCX] {docx_path}")
 
 

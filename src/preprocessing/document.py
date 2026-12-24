@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -155,6 +155,8 @@ class PageBoundary:
     crop_only: bool = False
     source: str = "none"
     reason: str = "no_reliable_boundary"
+    # Diagnostics only. Rejected corners are never sent to the warper.
+    guard_rejections: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self):
         return asdict(self)
@@ -206,6 +208,13 @@ def detect_document_quad_detailed(
     candidates.extend(("edges", cv2.convexHull(c)) for c in sorted(contours, key=cv2.contourArea, reverse=True)[:30])
 
     best = None
+    guard_rejections = []
+    checked_polygons = set()
+    # A page-sized connected luminance mask is an independent spatial hint
+    # that the paper continues outside a smaller, high-contrast rectangle.
+    # Chroma alone is unsafe: a neutral desk is also low saturation.
+    luminance_paper = next((mask for name,mask in paper_masks if name=="paper_luminance"), None)
+    paper_area = int(np.count_nonzero(luminance_paper)) if luminance_paper is not None else 0
     for source, contour in candidates:
         perimeter = cv2.arcLength(contour, True)
         for epsilon in (.012, .018, .027):
@@ -239,6 +248,32 @@ def detect_document_quad_detailed(
 
             polygon = np.zeros((sh, sw), np.uint8)
             cv2.fillConvexPoly(polygon, np.rint(pts).astype(np.int32), 255)
+            # V18: reject inner rectangles (table grids, form borders, frames)
+            # that are substantially contained in a larger connected paper
+            # surface. Strong edge support is NOT evidence of a page boundary
+            # when that same surface visibly extends beyond the candidate.
+            if luminance_paper is not None:
+                candidate_area=int(np.count_nonzero(polygon))
+                shared=int(np.count_nonzero((polygon>0)&(luminance_paper>0)))
+                outside=paper_area-shared
+                inside_coverage=shared/max(1,candidate_area)
+                outside_fraction=outside/max(1,sw*sh)
+                paper_coverage=shared/max(1,paper_area)
+                if inside_coverage>=.88 and outside_fraction>=.085 and paper_coverage<.88:
+                    key=tuple(np.rint(pts).astype(int).ravel())
+                    if key not in checked_polygons:
+                        checked_polygons.add(key)
+                        if len(guard_rejections)<24:
+                            guard_rejections.append({
+                                "reason":"paper_extends_outside_candidate",
+                                "source":source,
+                                "points":(pts/scale).astype(float).tolist(),
+                                "candidate_area_ratio":round(candidate_area/max(1,sw*sh),4),
+                                "inside_paper_coverage":round(inside_coverage,4),
+                                "outside_paper_fraction":round(outside_fraction,4),
+                                "retained_paper_fraction":round(paper_coverage,4),
+                            })
+                    continue
             agreement = []
             for _, mask in paper_masks:
                 union = np.count_nonzero((polygon > 0) | (mask > 0))
@@ -257,6 +292,10 @@ def detect_document_quad_detailed(
             if best is None or score > best[0]:
                 best = (score, pts, edge_support, clipped_sides, ratio, source)
     if best is None:
+        # Safety first: when all quadrilaterals are unsafe, keep the original
+        # framing. No inferred crop or warp is permitted in AUTO mode.
+        if guard_rejections:
+            return PageBoundary(reason="auto_crop_rejected_content_guard",guard_rejections=guard_rejections)
         return PageBoundary()
     score, pts, edge_support, clipped, ratio, source = best
     # Avoid resampling scans already aligned to the frame.
@@ -272,6 +311,7 @@ def detect_document_quad_detailed(
         crop_only=crop_only,
         source=source,
         reason=reason,
+        guard_rejections=guard_rejections,
     )
 
 
@@ -433,6 +473,8 @@ class DocumentPreprocessor:
             )
             info["perspective_detection"] = boundary.to_dict()
             points = boundary.points
+            if boundary.reason=="auto_crop_rejected_content_guard":
+                info["steps"].append("perspective_guard_keep_full_page")
         if points is not None:
             try:
                 info["perspective_points"] = points

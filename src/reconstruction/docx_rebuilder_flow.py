@@ -24,6 +24,7 @@ from src.reconstruction.layout_builder import (
     InlineBlock,
 )
 from src.reconstruction.document_structure import get_line_geometry, paragraph_groups, plain_line
+from src.reconstruction.column_bands import ColumnBand, find_column_bands
 from src.reconstruction.omml_math import (
     latex_to_omml,
     latex_to_linear_text,
@@ -107,11 +108,14 @@ class RebuildConfig:
     strict_line_flow: bool = False
     normalize_content_geometry: bool = True
     preserve_header_top_gap: bool = True
+    enable_body_column_bands: bool = True
 
     # =========================================================
     # TABLE
     # =========================================================
-    table_cell_margin_mm: float = 1.5
+    table_cell_margin_mm: float = 1.0
+    table_font_pt: float = 12.0
+    table_line_spacing_multiple: float = 1.0
     bordered_table_line_size_eighth_pt: int = 4
 
     bold_labels: tuple[str, ...] = (
@@ -155,6 +159,8 @@ class AbsoluteDocxRebuilder:
         self._line_geometry = {}
         self._body_left_px = None
         self._body_right_px = None
+        self._header_gutter = None
+        self._font_measure_cache = {}
         self.structure_report = []
 
         # Equation backend mặc định là parser OMML nội bộ: không cần cài
@@ -217,6 +223,7 @@ class AbsoluteDocxRebuilder:
         # V5: anchor chỉ có ý nghĩa trong đúng một trang.
         # Tránh trạng thái snap từ lần build trước ảnh hưởng lần build sau.
         self._x_anchors = []
+        self._header_gutter = None
 
         items = list(layout.items)
         self.render_order = []
@@ -241,10 +248,12 @@ class AbsoluteDocxRebuilder:
         self._clear_default_paragraph(doc)
 
         consumed_ids: set[int] = set()
+        column_bands = find_column_bands(items,self._img_w,self._img_h) if self.cfg.enable_body_column_bands else []
+        column_ids = {id(i) for band in column_bands for i in band.items}
 
         if self.cfg.enable_header_two_column:
             header_items = self._collect_header_items(items)
-            if header_items is not None:
+            if header_items is not None and not any(id(i) in column_ids for side in header_items for i in side):
                 left_items, right_items = header_items
                 if self.cfg.preserve_header_top_gap:
                     top_y=min(i.bbox[1] for i in left_items+right_items)
@@ -261,6 +270,8 @@ class AbsoluteDocxRebuilder:
             footer_group = self._collect_footer_items(
                 [item for item in items if id(item) not in consumed_ids]
             )
+            if footer_group is not None and any(id(i) in column_ids for side in footer_group for i in side):
+                footer_group = None
             if footer_group is not None:
                 left_footer, right_footer = footer_group
                 footer_ids = {id(item) for item in left_footer + right_footer}
@@ -270,9 +281,38 @@ class AbsoluteDocxRebuilder:
                and self._geom(i)[2]-self._geom(i)[0]>=.60*self._img_w]
         self._body_left_px=float(median([b[0] for b in broad])) if len(broad)>=3 else None
         self._body_right_px=float(median([b[2] for b in broad])) if len(broad)>=3 else None
-        groups = [[i] for i in body_items] if self.cfg.strict_line_flow else paragraph_groups(
-            body_items,self._line_geometry,self._img_w)
+        # Keep each column band as a unit, and only group text within
+        # uninterrupted single-column spans. No grouping across a band.
+        groups = []
+        band_by_item={id(i):band for band in column_bands for i in band.items}
+        emitted_bands=set()
+        run=[]
+        def flush_run():
+            groups.extend([[i] for i in run] if self.cfg.strict_line_flow else
+                          paragraph_groups(run,self._line_geometry,self._img_w))
+            run.clear()
+        for i in body_items:
+            band=band_by_item.get(id(i))
+            if band is None:
+                run.append(i)
+                continue
+            flush_run()
+            if id(band) not in emitted_bands:
+                emitted_bands.add(id(band))
+                groups.append(band)
+        flush_run()
         for group in groups:
+            if isinstance(group,ColumnBand):
+                if self.render_order:
+                    previous_y=max(i.bbox[3] for i in self.render_order)
+                    gap=group.bbox[1]-previous_y
+                    if gap>4:
+                        self._add_vertical_gap(doc,min(20.,max(0.,self._dy_pt(gap)*.7)))
+                self._render_body_columns(doc,image,group)
+                self.render_order.extend(group.items)
+                self.structure_report.append({"kind":"body_columns","bbox":group.bbox,
+                                              "gutter":group.gutter,"columns":[len(group.left),len(group.right)]})
+                continue
             item=group[0]
             self.render_order.extend(group)
             if len(group)>1:
@@ -367,29 +407,113 @@ class AbsoluteDocxRebuilder:
         for item in candidates:
             if item.bbox[1]-bottom > max(1.65*med,.025*self._img_h) and left and right:
                 break
-            # A broad line extending well into both halves starts the body.
-            if item.bbox[0] < split_x-.12*self._img_w and item.bbox[2] > split_x+.12*self._img_w:
+            # A centered/spanning heading after a left/right band starts the
+            # body, even when its own bbox is narrower than the old threshold.
+            midpoint=(item.bbox[0]+item.bbox[2])/2
+            crosses=item.bbox[0]<split_x-.035*self._img_w and item.bbox[2]>split_x+.035*self._img_w
+            centered=crosses and abs(midpoint-split_x)<.10*self._img_w
+            if centered or (item.bbox[0] < split_x-.12*self._img_w and item.bbox[2] > split_x+.12*self._img_w):
                 break
             side = left if (item.bbox[0]+item.bbox[2])/2 < split_x else right
             side.append(item)
             bottom=max(bottom,item.bbox[3])
         if len(left)<self.cfg.header_min_items_each_side or len(right)<self.cfg.header_min_items_each_side:
             return None
-        if max(i.bbox[2] for i in left)>min(i.bbox[0] for i in right)+.025*self._img_w:
-            return None
+        left_edge=max(i.bbox[2] for i in left)
+        right_edge=min(i.bbox[0] for i in right)
+        if left_edge>right_edge+.025*self._img_w:
+            # Tiled title boxes often extend across the gutter. Accept such
+            # an overlap only with two title groups and independently aligned,
+            # non-overlapping left/right anchor lines lower in the same band.
+            def is_title(i):
+                return any(b.label in {"doc_title","paragraph_title","header"} for b in i.line.blocks)
+            if not (any(is_title(i) for i in left) and any(is_title(i) for i in right)):
+                return None
+            if left_edge-right_edge>.15*self._img_w:
+                return None
+            anchors=[]
+            for a in left:
+                for b in right:
+                    if is_title(a) or is_title(b):
+                        continue
+                    if a.bbox[2]+.012*self._img_w>b.bbox[0]:
+                        continue
+                    if min(a.bbox[3],b.bbox[3])<max(a.bbox[1],b.bbox[1]):
+                        continue
+                    gutter=(a.bbox[2]+b.bbox[0])/2
+                    if abs(gutter-split_x)<=.12*self._img_w:
+                        anchors.append(gutter)
+            if not anchors:
+                return None
+            self._header_gutter=float(median(anchors))
         if abs(min(i.bbox[1] for i in left)-min(i.bbox[1] for i in right))>max(2*med,.04*self._img_h):
             return None
         return left,right
 
-    def _column_widths(self, left, right):
+    def _column_widths(self, left, right, gutter_override=None):
         """Estimate the gutter, not a fixed 48/52 split; keep a useful minimum."""
         left_edge=max(i.bbox[2] for i in left)
         right_edge=min(i.bbox[0] for i in right)
-        gutter=(left_edge+right_edge)/2
+        gutter=(left_edge+right_edge)/2 if gutter_override is None else gutter_override
         total=self._content_width_tw or self._dx_tw(self._img_w)
         ratio=max(.28,min(.65,self._x_tw(gutter)/max(1,total)))
         left_tw=round(total*ratio)
         return total,left_tw
+
+    def _render_body_columns(self,doc,image,band):
+        """Editable borderless cells keep the two lanes independent.
+        Use only for strongly supported bands, not arbitrary page blocks.
+        """
+        total=self._content_width_tw
+        split=max(round(total*.25),min(round(total*.75),self._x_tw(band.gutter)))
+        table=doc.add_table(rows=1,cols=2)
+        table.autofit=False
+        self._set_table_layout_fixed(table)
+        self._set_table_borders(table,0)
+        self._set_table_width(table,total)
+        for index,(items,width_tw,offset,origin,end) in enumerate((
+             (band.left,split,0,self._source_left,band.gutter),
+             (band.right,total-split,split,band.gutter,self._source_right))):
+            table.columns[index].width=Twips(width_tw)
+            cell=table.cell(0,index)
+            self._set_cell_width(cell,width_tw)
+            self._set_cell_margins(cell,0)
+            cell.vertical_alignment=WD_CELL_VERTICAL_ALIGNMENT.TOP
+            groups=[[i] for i in items] if self.cfg.strict_line_flow else paragraph_groups(
+                items,self._line_geometry,max(1,end-origin))
+            previous=None
+            for k,group in enumerate(groups):
+                p=cell.paragraphs[0] if k==0 else cell.add_paragraph()
+                self._reset_paragraph(p)
+                first=group[0]
+                geoms=[self._geom(i) for i in group]
+                base_left=min(g[0] for g in geoms)
+                base_right=max(g[2] for g in geoms)
+                left=max(0,min(width_tw-1,self._x_tw(base_left)-offset))
+                right=max(0,min(width_tw-left-1,offset+width_tw-self._x_tw(base_right)))
+                if len(group)>1:
+                    p.alignment=WD_ALIGN_PARAGRAPH.JUSTIFY
+                    p.paragraph_format.right_indent=Twips(right)
+                    p.paragraph_format.first_line_indent=Twips(min(width_tw-left-right-1,
+                        self._dx_tw(max(0,geoms[0][0]-base_left))))
+                else:
+                    p.alignment=WD_ALIGN_PARAGRAPH.LEFT
+                    # Keep a small gutter even on long text. Let ordinary lines
+                    # wrap in their own cell rather than overflowing its edge.
+                    p.paragraph_format.right_indent=Twips(min(right,60))
+                p.paragraph_format.left_indent=Twips(left)
+                p.paragraph_format.line_spacing=self.cfg.paragraph_line_spacing_multiple
+                gap=first.bbox[1]-(previous if previous is not None else band.bbox[1])
+                p.paragraph_format.space_before=Pt(min(14.,max(0.,self._dy_pt(gap)*.7)))
+                for n,item in enumerate(group):
+                    if item.kind=="image":
+                        self._append_crop_image(p,image,item.bbox,max_width_tw=max(1,width_tw-left-right))
+                    elif item.line:
+                        if n:
+                            p.add_run(" ").font.size=Pt(self.cfg.body_font_pt)
+                        self._render_blocks_into_paragraph(p,image,item.line.blocks,item.bbox[0],True,
+                            font_override=self.cfg.body_font_pt if plain_line(item) else None)
+                previous=max(i.bbox[3] for i in group)
 
     def _render_two_column_header(self, doc: Document, image: np.ndarray, left_items: list[LayoutItem], right_items: list[LayoutItem]) -> None:
         table = doc.add_table(rows=1, cols=2)
@@ -397,7 +521,7 @@ class AbsoluteDocxRebuilder:
         self._set_table_layout_fixed(table)
         self._set_table_borders(table, 0)
 
-        total_tw, left_tw = self._column_widths(left_items, right_items)
+        total_tw, left_tw = self._column_widths(left_items, right_items, self._header_gutter)
         self._set_table_width(table, total_tw)
         table.columns[0].width = Twips(left_tw)
         table.columns[1].width = Twips(max(1, total_tw-left_tw))
@@ -406,8 +530,17 @@ class AbsoluteDocxRebuilder:
         self._set_cell_margins(table.cell(0, 0), 0.0)
         self._set_cell_margins(table.cell(0, 1), 0.0)
 
+        title_fonts=[]
+        for side_items,width in ((left_items,left_tw),(right_items,total_tw-left_tw)):
+            for item in side_items:
+                if any(b.label=="doc_title" for b in item.line.blocks):
+                    title_fonts.append(self._fit_text_pt(self._item_plain_text(item),self._header_row_font(item),
+                                                         width/20-4,bold=True,min_pt=9.5))
+        common_title_pt=min(title_fonts) if title_fonts else None
+
         for cell, side_items, align in ((table.cell(0, 0), left_items, WD_ALIGN_PARAGRAPH.CENTER), (table.cell(0, 1), right_items, WD_ALIGN_PARAGRAPH.CENTER)):
             cell.text = ""
+            cell.vertical_alignment=WD_CELL_VERTICAL_ALIGNMENT.TOP
             previous_bottom=None
             for idx, item in enumerate(side_items):
                 p = cell.paragraphs[0] if idx == 0 else cell.add_paragraph()
@@ -417,8 +550,15 @@ class AbsoluteDocxRebuilder:
                     p.paragraph_format.space_before=Pt(min(10.,max(0.,self._dy_pt(item.bbox[1]-previous_bottom)*.6)))
                 previous_bottom=item.bbox[3]
                 p.paragraph_format.line_spacing=1.0
+                size=self._header_row_font(item)
+                is_title=any(b.label=="doc_title" for b in item.line.blocks)
+                if is_title and common_title_pt is not None:
+                    size=common_title_pt
+                else:
+                    size=self._fit_text_pt(self._item_plain_text(item),size,cell.width.pt-4,
+                                           bold=any(b.label in self.cfg.bold_labels for b in item.line.blocks),min_pt=9.5)
                 self._render_blocks_into_paragraph(p, image, item.line.blocks, line_x1=item.bbox[0], ignore_horizontal_position=True,
-                                                   font_override=self._header_row_font(item))
+                                                   font_override=size)
 
         self.structure_report.append({"kind":"header","columns":[len(left_items),len(right_items)]})
         after = doc.add_paragraph()
@@ -742,8 +882,10 @@ class AbsoluteDocxRebuilder:
         p.paragraph_format.space_before = Pt(6.0)
         
         snapped_x = self._get_snapped_x(item.bbox[0])
-        p.paragraph_format.left_indent = Twips(self._x_tw(snapped_x))
-        self._append_crop_image(p, image, item.bbox, transparent_ink=False)
+        left=self._x_tw(snapped_x)
+        p.paragraph_format.left_indent = Twips(left)
+        self._append_crop_image(p,image,item.bbox,transparent_ink=False,
+                                max_width_tw=max(1,self._content_width_tw-left))
 
     def _append_crop_image(
         self,
@@ -773,6 +915,47 @@ class AbsoluteDocxRebuilder:
         )
         return True
 
+    def _fit_text_pt(self,text,font_pt,available_pt,bold=False,min_pt=10.0):
+        """Fit a short source line without forcing text into an exact-height box.
+        Use available fonts for width estimation, not a hard-coded character count.
+        If metrics are unavailable, ordinary Word wrapping remains the fallback.
+        """
+        if not text or available_pt<=0:
+            return font_pt
+        try:
+            from PIL import ImageFont
+            import os
+            base=Path(os.environ.get("WINDIR",r"C:\Windows"))/"Fonts"
+            family=self.cfg.font_name.casefold()
+            if "arial" in family:
+                windows="arialbd.ttf" if bold else "arial.ttf"
+                linux="LiberationSans-Bold.ttf" if bold else "LiberationSans-Regular.ttf"
+            else:
+                windows="timesbd.ttf" if bold else "times.ttf"
+                linux="LiberationSerif-Bold.ttf" if bold else "LiberationSerif-Regular.ttf"
+            key=(family,bool(bold))
+            if key not in self._font_measure_cache:
+                font=None
+                candidates=[str(base/windows),"/usr/share/fonts/truetype/liberation/"+linux,
+                            "/usr/share/fonts/truetype/liberation2/"+linux,linux]
+                for path in candidates:
+                    try:
+                        font=ImageFont.truetype(path,100)
+                        break
+                    except OSError:
+                        continue
+                self._font_measure_cache[key]=font
+            font=self._font_measure_cache[key]
+            if font is None:
+                return font_pt
+            length=max(font.getlength(t) for t in text.splitlines())/100.0
+            if length<=0:
+                return font_pt
+            fitted=min(font_pt,available_pt/(length*1.03))
+            return min(font_pt,max(min_pt,int(fitted*2)/2))
+        except Exception:
+            return font_pt
+
     def _render_table(self, doc: Document, image: np.ndarray, item: LayoutItem) -> None:
         structure = (item.source or {}).get("table") or {}
         rows, cols = int(structure.get("rows") or 0), int(structure.get("cols") or 0)
@@ -780,7 +963,9 @@ class AbsoluteDocxRebuilder:
             self._render_image_block(doc, image, item)
             return
 
-        doc.add_paragraph() # Cách bảng ra một chút
+        # Do not insert a full-sized default paragraph before a table.
+        # Source gap is represented by a compact spacer only.
+        self._add_vertical_gap(doc,min(7.,max(2.,self._dy_pt(item.gap_before_px)*.45)))
         table = doc.add_table(rows=rows, cols=cols)
         table.autofit = False
         self._set_table_layout_fixed(table)
@@ -788,16 +973,25 @@ class AbsoluteDocxRebuilder:
         tx1, ty1, tx2, ty2 = map(float, item.bbox)
         # Bảng cũng nên bắt thẳng hàng lề trái
         snapped_tx1 = self._get_snapped_x(tx1)
-        self._set_table_indent(table, self._x_tw(snapped_tx1))
-        self._set_table_width(table, min(self._content_width_tw or self._dx_tw(tx2-tx1),self._dx_tw(tx2-tx1)))
+        indent=self._x_tw(snapped_tx1)
+        self._set_table_indent(table,indent)
+        requested=max(1,self._dx_tw(tx2-tx1))
+        table_width=max(1,min((self._content_width_tw or requested)-indent,requested))
+        self._set_table_width(table,table_width)
 
         self._set_table_borders(table, 0 if "borderless" in str(structure.get("mode") or "").lower() else self.cfg.bordered_table_line_size_eighth_pt)
 
         cells = structure.get("cells") or []
         x_edges, y_edges = self._infer_grid_edges(item.bbox, rows, cols, cells)
 
-        for c in range(cols):
-            self._set_cell_width(table.cell(0, c), self._dx_tw(x_edges[c + 1] - x_edges[c]))
+        # Set tblGrid AND every cell before merging. Word otherwise sees
+        # the default equal-width grid and can undo the detected proportions.
+        edges=[round(table_width*(x-tx1)/max(1.,tx2-tx1)) for x in x_edges]
+        widths=[max(1,b-a) for a,b in zip(edges,edges[1:])]
+        for c,width in enumerate(widths):
+            table.columns[c].width=Twips(width)
+            for r in range(rows):
+                self._set_cell_width(table.cell(r,c),width)
 
         merged_cells = set()
         for cell_data in sorted(cells, key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))):
@@ -824,12 +1018,19 @@ class AbsoluteDocxRebuilder:
                 tc = cell._tc
                 if tc not in filled_tcs:
                     filled_tcs.add(tc)
-                    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
                     self._set_cell_margins(cell, self.cfg.table_cell_margin_mm)
-                    cell.text = sanitize_text(cell_data.get("text", ""))
-                    if cell.paragraphs:
-                        cell.paragraphs[0].paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
-                        cell.paragraphs[0].paragraph_format.line_spacing = 1.15
+                    value=sanitize_text(cell_data.get("text", "") or "")
+                    cell.text=value
+                    size=self._fit_text_pt(value,min(self.cfg.body_font_pt,self.cfg.table_font_pt),
+                                           cell.width.pt-2*Mm(self.cfg.table_cell_margin_mm).pt-2,min_pt=10.5)
+                    for p in cell.paragraphs:
+                        self._reset_paragraph(p)
+                        p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+                        p.paragraph_format.line_spacing = self.cfg.table_line_spacing_multiple
+                        for run in p.runs:
+                            run.font.name=self.cfg.font_name
+                            run.font.size=Pt(size)
 
     def _infer_grid_edges(self, table_bbox, rows: int, cols: int, cells: list[dict]):
         tx1, ty1, tx2, ty2 = map(float, table_bbox)
@@ -851,6 +1052,16 @@ class AbsoluteDocxRebuilder:
         def resolve(samples, start, end, n):
             edges = [float(median(s)) if s else None for s in samples]
             edges[0], edges[-1] = float(start), float(end)
+            # Ignore conflicting or out-of-bounds interior samples. A
+            # malformed cell must not push the inferred grid past table bbox.
+            minimum=max(.001,(end-start)/max(1,n)*.025)
+            prev=float(start)
+            for i in range(1,n):
+                v=edges[i]
+                if v is None or v<=prev+minimum or v>=end-minimum*(n-i):
+                    edges[i]=None
+                else:
+                    prev=v
             known = [i for i, v in enumerate(edges) if v is not None]
             for a, b in zip(known, known[1:]):
                 if b - a > 1:
@@ -859,7 +1070,7 @@ class AbsoluteDocxRebuilder:
             fallback = (end - start) / max(1, n)
             for i in range(1, n + 1):
                 if edges[i] is None: edges[i] = edges[i - 1] + fallback
-                if edges[i] <= edges[i - 1]: edges[i] = edges[i - 1] + 1.0
+                if edges[i] <= edges[i - 1]: edges[i] = edges[i - 1] + minimum
             return edges
 
         return resolve(xs, tx1, tx2, cols), resolve(ys, ty1, ty2, rows)

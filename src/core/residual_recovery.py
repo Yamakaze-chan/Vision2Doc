@@ -67,7 +67,8 @@ def residual_candidates(image, final_boxes, layout_boxes=()):
     groups=cv2.dilate(glyphs,kernel)
     count,group_labels,group_stats,_=cv2.connectedComponentsWithStats(groups,8)
     results=[]
-    for i,(x,y,cw,ch,_) in enumerate(group_stats[1:],1):
+    for i, stats in enumerate(group_stats[1:],1):
+        x,y,cw,ch,_ = map(int, stats)
         # Find the true (not dilated) bounds of the grouped ink.
         local=(group_labels[y:y+ch,x:x+cw]==i)&(glyphs[y:y+ch,x:x+cw]>0)
         ys,xs=np.where(local)

@@ -46,3 +46,7 @@ Desktop.ini
 *.zip
 *.7z
 *.rar
+
+
+benchmark_*
+a.txt

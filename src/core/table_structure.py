@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import cv2
 import numpy as np
+from src.core.pipeline_safety import inset_cell_bbox
 
 
 @dataclass
@@ -225,12 +226,7 @@ class BorderedTableAnalyzer:
             col=c,
             rowspan=rs,
             colspan=cs,
-            bbox=(
-                xs[c] + p,
-                ys[r] + p,
-                xs[c + cs] - p,
-                ys[r + rs] - p
-            )
+            bbox=inset_cell_bbox(xs[c], ys[r], xs[c + cs], ys[r + rs], p)
         )
 
     def analyze(self, img, repair=False):
@@ -441,12 +437,7 @@ class BorderlessTableAnalyzer:
                     TableCell(
                         row=r,
                         col=c,
-                        bbox=(
-                            cb[c] + p,
-                            rb[r] + p,
-                            cb[c + 1] - p,
-                            rb[r + 1] - p
-                        )
+                        bbox=inset_cell_bbox(cb[c], rb[r], cb[c + 1], rb[r + 1], p)
                     )
                 )
 
