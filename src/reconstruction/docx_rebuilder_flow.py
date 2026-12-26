@@ -16,6 +16,7 @@ from docx.oxml.ns import qn
 from docx.shared import Mm, Pt, Twips
 
 # Import từ layout_builder cục bộ của hệ thống
+from src.core.output_safety import atomic_docx_save
 from src.reconstruction.layout_builder import (
     CoordinateLayoutBuilder,
     DocumentLayout,
@@ -382,7 +383,7 @@ class AbsoluteDocxRebuilder:
                 print("[V23 FORMAT FALLBACK]", report["error"])
         else:
             self.geometry_report["layout_fidelity_v23"] = {"enabled": False, "changes": []}
-        doc.save(str(output_path))
+        atomic_docx_save(doc, output_path)
         return output_path
 
     def _setup_page(self, doc: Document) -> None:

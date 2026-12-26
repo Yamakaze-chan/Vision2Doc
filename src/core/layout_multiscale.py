@@ -2,6 +2,7 @@ from pathlib import Path
 from src.core.pipeline_safety import write_debug_json
 
 import cv2
+from src.core.output_safety import write_image
 import numpy as np
 
 
@@ -255,7 +256,7 @@ def predict_layout_multiscale(
 
     if include_full:
         full_path = debug_dir / "full.png"
-        if not cv2.imwrite(str(full_path), image):
+        if not write_image(full_path, image):
             raise RuntimeError(f"Không thể lưu full layout image: {full_path}")
 
         output = model.predict(
@@ -305,7 +306,7 @@ def predict_layout_multiscale(
         tile_path = debug_dir / tile_name
 
         # Dùng file path để tương thích với cách main hiện tại gọi Paddle.
-        if not cv2.imwrite(str(tile_path), crop):
+        if not write_image(tile_path, crop):
             raise RuntimeError(f"Không thể lưu tile: {tile_path}")
 
         output = model.predict(

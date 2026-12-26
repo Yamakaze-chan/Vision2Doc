@@ -237,23 +237,24 @@ class PipelineBridge:
 
                 image_path = Path(image_path).resolve()
                 out_dir = output_base / image_path.stem
-                out_dir.mkdir(parents=True, exist_ok=True)
-
-                progress({
-                    "type": "start_file",
-                    "index": index,
-                    "total": total,
-                    "path": image_path,
-                    "output_dir": out_dir,
-                })
-
-                print(f"\n{'=' * 72}")
-                print(f"[{index}/{total}] {image_path.name}")
-                print(f"INPUT : {image_path}")
-                print(f"OUTPUT: {out_dir}")
 
                 started = time.perf_counter()
                 try:
+                    from src.core.output_safety import reserve_output_dir, inspect_docx
+                    out_dir = reserve_output_dir(output_base, image_path.stem)
+                    progress({
+                        "type": "start_file",
+                        "index": index,
+                        "total": total,
+                        "path": image_path,
+                        "output_dir": out_dir,
+                    })
+
+                    print(f"\n{'=' * 72}")
+                    print(f"[{index}/{total}] {image_path.name}")
+                    print(f"INPUT : {image_path}")
+                    print(f"OUTPUT: {out_dir}")
+
                     m.process_single_image(
                         runtime.model,
                         runtime.splitter,
@@ -266,12 +267,13 @@ class PipelineBridge:
                     )
                     elapsed = time.perf_counter() - started
                     docx = out_dir / f"{image_path.stem}.docx"
+                    inspect_docx(docx)
                     success += 1
                     result = {
                         "ok": True,
                         "path": image_path,
                         "output_dir": out_dir,
-                        "docx": docx if docx.exists() else None,
+                        "docx": docx,
                         "elapsed": elapsed,
                     }
                     results.append(result)

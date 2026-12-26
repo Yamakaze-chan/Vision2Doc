@@ -29,6 +29,7 @@ from src.core.layout_multiscale import predict_layout_multiscale
 from src.core.layout_engine import refine_layout, sanitize_boxes, conflicting_visual_owner, write_layout_diagnostics
 from src.core.residual_recovery import recover_unassigned_text_lines
 from src.core.pipeline_safety import valid_bbox, run_diagnostic, write_debug_json
+from src.core.output_safety import write_image, reserve_output_dir, require_fresh_target, inspect_docx, validate_table_grid
 from src.core.text_row_geometry import repair_merged_text_lines
 from src.core.sparse_cell import sparse_cell_crop
 from src.core.line_integrity import repair_detached_bands, repair_cell_splits, repair_tiled_rows
@@ -57,7 +58,7 @@ TEXT_LABELS = {
     "formula_number",
 }
 
-PIPELINE_PATCH_VERSION = "V23-layout-fidelity"
+PIPELINE_PATCH_VERSION = "V26-generalization-stabilization"
 ENABLE_LINE_INTEGRITY = True  # Set False to use the V21 line-routing baseline.
 
 
@@ -1365,6 +1366,38 @@ def read_mixed_line(
             continue
         active.append((fb, formula_box, latex))
 
+    # V25: weak numeric notation embedded in prose belongs to the full text
+    # crop, not a standalone Equation. Reject only with contextual geometry
+    # and syntax evidence. Do not remove pixels or guess a numeric value.
+    from src.core.structural_safety import inline_measurement_like
+    safe_active, weak_active = [], []
+    verified_full_line = None
+    for fb, formula_box, latex in active:
+        if inline_measurement_like(latex, fb, line):
+            weak_active.append((fb, formula_box, latex))
+        else:
+            safe_active.append((fb, formula_box, latex))
+    if weak_active and safe_active:
+        # In a line with independently validated algebra, retain weak
+        # neighbouring expressions rather than fragmenting a larger equation.
+        safe_active = active
+        weak_active = []
+    if weak_active and not safe_active:
+        # Preserve the old mixed output if whole-line OCR fails or produces
+        # implausibly little text. Never leave the removed crop empty.
+        candidate_text = ocr_reader.read_line(image, line) or ""
+        prose_words = [word for word in candidate_text.split()
+                       if sum(ch.isalpha() for ch in word) >= 3]
+        if len(prose_words) >= 2 and any(sum(ch.isalpha() for ch in word) >= 4 for word in prose_words):
+            verified_full_line = candidate_text
+        else:
+            safe_active = active
+            weak_active = []
+    for fb, formula_box, latex in weak_active:
+        rejected_formula_boxes.append(list(fb))
+        print(f"  [V25 FORMULA->TEXT] bbox={fb} latex={latex!r}")
+    active = safe_active
+
     # No trustworthy formula: OCR the untouched physical line once. This is the
     # key anti-regression path for ordinary text and tiny inline symbols.
     if not active:
@@ -1373,7 +1406,7 @@ def read_mixed_line(
                 "coordinate": line, "text": "", "segments": [],
                 "rejected_formula_boxes": rejected_formula_boxes,
             }
-        text = ocr_reader.read_line(image, line)
+        text = verified_full_line if verified_full_line is not None else ocr_reader.read_line(image, line)
         text = text.strip() if text else ""
         return {
             "coordinate": line,
@@ -1926,6 +1959,18 @@ def prepare_text_line_plan(image, layout_boxes, formula_boxes, splitter, *, same
                 for evt in repairs:
                     integrity.append({"region_id": region, **evt})
                     fallbacks[(region, tuple(evt["output"]))] = evt["fallback"]
+            if ENABLE_LINE_INTEGRITY:
+                from src.core.structural_safety import merge_same_region_fragments
+                try:
+                    lines, repairs = merge_same_region_fragments(lines)
+                    for evt in repairs:
+                        integrity.append({"region_id": region, **evt})
+                        expanded = []
+                        for part in evt["fallback"]:
+                            expanded.extend(fallbacks.get((region, tuple(part)), [part]))
+                        fallbacks[(region, tuple(evt["output"]))] = expanded
+                except Exception as exc:
+                    print(f"  [V25 REGION ROW FALLBACK] {type(exc).__name__}: {exc}")
         plans[region] = lines
     # tile_bbox is in layout-image coordinates: do not use seam geometry with
     # a separately resized legacy layout preprocessing path.
@@ -1961,7 +2006,11 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                          layout_preprocessor=None, document_preprocessor=None):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    docx_path = require_fresh_target(output_dir, Path(image_path).stem)
     print(f"  [PIPELINE PATCH] {PIPELINE_PATCH_VERSION}")
+    verifier = getattr(ocr_reader, "reliability", None)
+    if verifier is not None:
+        verifier.reset()
 
     # Decode once and respect EXIF orientation (important for phone photos).
     source_image = load_image_oriented(image_path)
@@ -1990,7 +2039,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
             f"  [DOCUMENT PREPROCESS] mode={processed.info.get('mode')} "
             f"steps={processed.info.get('steps', [])}"
         )
-        run_diagnostic("document_preprocessed.png", cv2.imwrite, str(output_dir / "document_preprocessed.png"), image)
+        run_diagnostic("document_preprocessed.png", write_image, str(output_dir / "document_preprocessed.png"), image)
     else:
         image = source_image.copy()
         print("  [DOCUMENT PREPROCESS] disabled")
@@ -2009,7 +2058,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     print(f"  [LAYOUT INPUT] {layout_w}x{layout_h}")
 
     layout_input_path = output_dir / "layout_input_preprocessed.png"
-    if not cv2.imwrite(str(layout_input_path), layout_input):
+    if not write_image(layout_input_path, layout_input):
         raise RuntimeError(f"Không thể lưu layout input: {layout_input_path}")
 
     preprocess_debug.update({
@@ -2073,7 +2122,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     raw_layout_boxes, raw_invalid = sanitize_boxes(raw_layout_boxes, layout_input.shape)
     write_debug_json(output_dir / "layout_boxes_raw.json", raw_layout_boxes)
     run_diagnostic("02_layout_raw.png", write_layout_diagnostics, layout_input, raw_layout_boxes, output_dir / "02_layout_raw.png")
-    run_diagnostic("01_preprocessed.png", cv2.imwrite, str(output_dir / "01_preprocessed.png"), image)
+    run_diagnostic("01_preprocessed.png", write_image, str(output_dir / "01_preprocessed.png"), image)
 
     # raw_layout_boxes hiện ở hệ tọa độ layout_input.
     # Map về hệ tọa độ WORKING IMAGE (ảnh đã perspective/rotation/tone correction).
@@ -2118,6 +2167,16 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         write_debug_json(output_dir / filename, payload)
     run_diagnostic("03_layout_refined.png", write_layout_diagnostics, image, layout_boxes, output_dir / "03_layout_refined.png")
 
+    # Run before visual ownership or residual recovery. An image falsely
+    # classified as a background must never own nearby text pixels.
+    from src.core.structural_safety import filter_background_visuals
+    try:
+        layout_boxes, rejected_visuals = filter_background_visuals(image, layout_boxes)
+    except Exception as exc:
+        rejected_visuals = [{"error": type(exc).__name__, "reason": "preserve_baseline"}]
+    write_debug_json(output_dir / "visual_validation_report.json", rejected_visuals)
+    write_debug_json(output_dir / "layout_boxes_validated.json", layout_boxes)
+    print(f"  [V25 VISUAL VALIDATION] {len(rejected_visuals)} decisions")
     formula_boxes = filter_formula_detections(layout_boxes, image.shape)
     print(f"  [FORMULA ROUTER] usable={len(formula_boxes)}")
 
@@ -2133,7 +2192,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     )
 
     # Debug để quan sát vị trí formula detector; không phải nguồn OCR chính ở V9.
-    run_diagnostic("text_ocr_masked.jpg", cv2.imwrite, str(output_dir / "text_ocr_masked.jpg"), text_ocr_image)
+    run_diagnostic("text_ocr_masked.jpg", write_image, str(output_dir / "text_ocr_masked.jpg"), text_ocr_image)
 
     final_boxes, table_regions = [], []
     visual_owned_lines = []
@@ -2383,6 +2442,7 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
                 text_ocr_image=image,
                 formula_cache=formula_ocr_cache,
             )
+            validate_table_grid(structure)
             print_table(structure, i)
             final_boxes.append({**table, "table": structure})
 
@@ -2423,7 +2483,14 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
         )
         if not formula_latex_is_plausible(latex):
             if latex:
-                print(f"  [DROP INVALID STANDALONE FORMULA] bbox={formula_box} latex={latex!r}")
+                print(f"  [INVALID STANDALONE FORMULA] bbox={formula_box} latex={latex!r}")
+            # A failed equation may not silently disappear. If the crop is not
+            # already covered by text/table, retain pixels for manual review.
+            covered = any(overlap_ratio(coords, b["coordinate"]) > .55
+                          for b in final_boxes if b.get("text") or b.get("table"))
+            if not covered and has_ink(image, coords, threshold=.003):
+                final_boxes.append({**box,"label":"image","normalized_label":"image",
+                                    "fallback":"unreadable_formula_crop","text":""})
             continue
         print(f"  [FORMULA STANDALONE] {latex}")
         final_boxes.append({
@@ -2469,6 +2536,26 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     )
 
     write_debug_json(output_dir / "final_line_overlap_removed.json", final_line_removed)
+    from src.core.structural_safety import formula_syntax_warnings
+    formula_review = []
+    for b in final_boxes:
+        segs = list(b.get("segments") or [])
+        for cell in (b.get("table") or {}).get("cells", []):
+            for line in cell.get("lines", []):
+                segs.extend(line.get("segments") or [])
+        for seg in segs:
+            if seg.get("type") != "formula":
+                continue
+            warnings = formula_syntax_warnings(seg.get("latex", ""))
+            if warnings:
+                formula_review.append({"coordinate": seg.get("coordinate"), "latex": seg.get("latex"), "warnings": warnings})
+    write_debug_json(output_dir / "formula_validation_report.json", {
+        "routed_to_text": formula_text_fallback_boxes, "syntax_review": formula_review,
+    })
+    if verifier is not None:
+        write_debug_json(output_dir / "ocr_reliability_report.json", {
+            "engine": "VietOCR", "events": verifier.events,
+        })
     write_debug_json(output_dir / "result_split.json", {
         "pipeline_patch": PIPELINE_PATCH_VERSION,
         "splitter_patch": getattr(splitter, "PATCH_VERSION", "unknown"),
@@ -2492,7 +2579,6 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
 
     # Dựng Word theo tọa độ của working image đã chuẩn hóa.
     # formula_mode="omml": dùng LaTeX đã OCR để tạo Word Equation native, không chèn ảnh công thức.
-    docx_path = output_dir / f"{image_path.stem}.docx"
     rebuilder = AbsoluteDocxRebuilder(
         RebuildConfig(
 
@@ -2511,6 +2597,14 @@ def process_single_image(model, splitter, ocr_reader, formula_recognizer,
     run_diagnostic("04_reading_order.png", write_layout_diagnostics, image, order_boxes, output_dir / "04_reading_order.png", numbered=True)
     run_diagnostic("visualized.jpg", draw_result, image, final_boxes, output_dir / "visualized.jpg")
     run_diagnostic("result_full.txt", save_full_text_report, final_boxes, output_dir / "result_full.txt")
+    output_check = inspect_docx(docx_path)
+    fallbacks = [{"coordinate": b.get("coordinate"), "fallback": b.get("fallback")}
+                 for b in final_boxes if b.get("fallback")]
+    write_debug_json(output_dir / "conversion_integrity.json", {
+        "container_checked": True, "docx": output_check,
+        "fallback_regions": fallbacks, "requires_visual_review": bool(fallbacks),
+        "note": "Container and explicit fallback checks only; no claim of content accuracy.",
+    })
     print(f"  [DOCX] {docx_path}")
 
 
@@ -2572,8 +2666,7 @@ def main():
         print(f"\n[{i}/{len(images)}] {image_path.name}")
         start = time.perf_counter()
         try:
-            out = OUTPUT_DIR / image_path.stem
-            out.mkdir(parents=True, exist_ok=True)
+            out = reserve_output_dir(OUTPUT_DIR, image_path.stem)
             process_single_image(
                 model, splitter, ocr_reader, formula_recognizer,
                 table_analyzer, image_path, out,

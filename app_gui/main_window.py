@@ -1684,6 +1684,8 @@ class MainWindow(ctk.CTkFrame):
                 out_dir = output_root / image_path.stem
                 preprocess_cfg = {}
                 try:
+                    from src.core.output_safety import reserve_output_dir
+                    out_dir = reserve_output_dir(output_root, image_path.stem)
                     preprocess_cfg = deepcopy(
                         self._run_preprocess_overrides.get(
                             image_path, self._run_preprocess_settings

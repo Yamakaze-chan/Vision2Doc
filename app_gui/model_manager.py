@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from runtime_paths import APP_DIR, resolve_vietocr_weight
+from src.core.output_safety import require_fresh_target, inspect_docx
 
 import sys
 import traceback
@@ -324,6 +325,7 @@ class ModelManager:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        expected = require_fresh_target(output_dir, Path(image_path).stem)
         fn = b.pipeline.process_single_image
         sig = inspect.signature(fn)
         kwargs = {}
@@ -352,11 +354,8 @@ class ModelManager:
             **kwargs,
         )
 
-        expected = output_dir / f"{Path(image_path).stem}.docx"
-        if expected.exists():
-            return expected
+        if not expected.is_file():
+            raise RuntimeError("Đã xử lý xong nhưng không tìm thấy đúng file Word đầu ra.")
+        inspect_docx(expected)
+        return expected
 
-        docx_files = sorted(output_dir.glob("*.docx"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if docx_files:
-            return docx_files[0]
-        raise RuntimeError("Đã xử lý xong nhưng không tìm thấy file Word đầu ra.")

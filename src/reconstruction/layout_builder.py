@@ -544,9 +544,17 @@ class CoordinateLayoutBuilder:
                 a, b = existing.bbox, candidate.bbox
                 a_ids={blk.source.get("region_id") for blk in existing.blocks if blk.source.get("region_id") is not None}
                 b_ids={blk.source.get("region_id") for blk in candidate.blocks if blk.source.get("region_id") is not None}
-                if a_ids & b_ids:
-                    # The splitter already assigned separate physical rows.
-                    continue
+                same_region = bool(a_ids & b_ids)
+                if same_region:
+                    # V25: two physical fragments from one parent can be a
+                    # split word row. Require a nearby spanning row as independent
+                    # geometry evidence; don't merge repeated column gutters.
+                    from src.core.structural_safety import merge_same_region_fragments
+                    peers=[list(q.bbox) for q in ordered if any(
+                        blk.source.get("region_id") in (a_ids & b_ids) for blk in q.blocks)]
+                    _, repairs=merge_same_region_fragments(peers)
+                    if not any({tuple(a),tuple(b)}=={tuple(x) for x in e["inputs"]} for e in repairs):
+                        continue
                 ah = max(1.0, a[3] - a[1])
                 bh = max(1.0, b[3] - b[1])
                 max_h = max(ah, bh)

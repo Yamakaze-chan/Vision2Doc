@@ -17,6 +17,7 @@ except ImportError:
     from vietocr.tool.predictor import Predictor
 
 from src.core.ai_ocr import AIOCRConfig, CompatibleVisionOCR
+from src.core.ocr_reliability import OCRReliability
 from runtime_paths import resolve_vietocr_config, resolve_vietocr_weight
 
 
@@ -83,6 +84,8 @@ class VietOCRLineReader:
 
         self.ai_config = ai_config or AIOCRConfig(enabled=False)
         self.ai_reader = CompatibleVisionOCR(self.ai_config)
+        self.reliability = OCRReliability()
+        print("  [V25 OCR VERIFY] existing VietOCR only")
 
     # =========================================================
     # PUBLIC API CHO DESKTOP APP
@@ -334,7 +337,7 @@ class VietOCRLineReader:
             return b
         return a
 
-    def _read_vietocr_single(self, cropped: np.ndarray) -> str:
+    def _read_vietocr_single(self, cropped: np.ndarray, coordinate=None) -> str:
         if cropped is None or cropped.size == 0:
             return ""
 
@@ -360,8 +363,8 @@ class VietOCRLineReader:
             chosen = self._choose_prefix_retry(text, alt_text, prob, alt_prob)
             if chosen != text:
                 print(f"  [VIETOCR PREFIX RETRY] {text!r} -> {chosen!r}")
-                text = chosen
-        return text.strip() if text else ""
+                text, prob = chosen, alt_prob if chosen == alt_text else None
+        return self._verify_technical_crop(cropped, text.strip() if text else "", coordinate, prob)
 
     @staticmethod
     def _split_wide_text_crop(cropped: np.ndarray) -> list[np.ndarray]:
@@ -429,13 +432,26 @@ class VietOCRLineReader:
                 chunks.append(chunk)
         return chunks if len(chunks) >= 2 else [cropped]
 
-    def _read_vietocr_crop(self, cropped: np.ndarray) -> str:
+    def _verify_technical_crop(self, cropped, text, coordinate=None, probability=None):
+        verifier = getattr(self, "reliability", None)
+        if verifier is None or self.ai_config.enabled:
+            return text
+        def retry():
+            # Three preprocessing views of the same crop, same predictor.
+            return [
+                self._predict_vietocr(self._add_safe_white_border(self._retry_variant(cropped))),
+                self._predict_vietocr(self._add_safe_white_border(self._binary_retry_variant(cropped))),
+                self._predict_vietocr(self._fragment_white_border(cropped, 0.95)),
+            ]
+        return verifier.verify(cropped, text, retry=retry, bbox=coordinate, base_probability=probability)
+
+    def _read_vietocr_crop(self, cropped: np.ndarray, coordinate=None) -> str:
         if cropped is None or cropped.size == 0:
             return ""
         chunks = self._split_wide_text_crop(cropped)
         if len(chunks) <= 1:
-            return self._read_vietocr_single(cropped)
-        texts = [self._read_vietocr_single(chunk).strip() for chunk in chunks]
+            return self._read_vietocr_single(cropped, coordinate)
+        texts = [self._read_vietocr_single(chunk, coordinate).strip() for chunk in chunks]
         texts = [t for t in texts if t]
         if texts:
             print(f"  [VIETOCR CHUNK] {len(chunks)} parts")
@@ -610,7 +626,10 @@ class VietOCRLineReader:
         chosen = self._choose_fragment_consensus(
             text_a, text_b, prob_a, prob_b, boundary=boundary
         ).strip()
-        return self._restore_short_fragment_space(crop, chosen)
+        restored = self._restore_short_fragment_space(crop, chosen)
+        # Use the confidence of the actual selected reading, not a different view.
+        probability = prob_a if chosen == text_a else (prob_b if chosen == text_b else None)
+        return self._verify_technical_crop(crop, restored, coordinate, probability if restored == chosen else None)
 
     def read_lines(self, image_bgr, coordinates: list) -> list[str]:
         """Đọc nhiều dòng; khi AI bật sẽ gom batch để giảm token/request.
@@ -624,7 +643,7 @@ class VietOCRLineReader:
 
         crops = [self._crop_coordinate(image_bgr, c) for c in coords]
         if not self.ai_config.enabled:
-            return [self._read_vietocr_crop(crop) if crop.size else "" for crop in crops]
+            return [self._read_vietocr_crop(crop, coord) if crop.size else "" for crop, coord in zip(crops, coords)]
 
         out: list[str] = [""] * len(crops)
         batch_size = max(1, int(getattr(self.ai_config, "batch_size", 8) or 8))
@@ -686,7 +705,7 @@ class VietOCRLineReader:
 
             # Offline: giữ nguyên VietOCR.
             if not self.ai_config.enabled:
-                return self._read_vietocr_crop(cropped)
+                return self._read_vietocr_crop(cropped, coordinate)
 
             # AI mode: người dùng chủ động chọn. Không có heuristic tự quyết định.
             ai_text = self.ai_reader.recognize(cropped)

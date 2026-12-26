@@ -9,7 +9,8 @@ EVIDENCE={
     "layout_refinement_report.json","document_layout.json","document_structure.json",
     "page_geometry.json","preprocess_info.json","line_integrity_report.json",
     "residual_recovery_report.json","merged_row_repairs.json",
-    "final_line_overlap_removed.json","visual_owned_lines.json"
+    "final_line_overlap_removed.json","visual_owned_lines.json",
+    "visual_validation_report.json","layout_boxes_validated.json","ocr_reliability_report.json","formula_validation_report.json","conversion_integrity.json"
 }
 
 
