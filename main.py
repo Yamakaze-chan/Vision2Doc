@@ -57,7 +57,7 @@ TEXT_LABELS = {
     "formula_number",
 }
 
-PIPELINE_PATCH_VERSION = "V22-line-integrity"
+PIPELINE_PATCH_VERSION = "V23-layout-fidelity"
 ENABLE_LINE_INTEGRITY = True  # Set False to use the V21 line-routing baseline.
 
 

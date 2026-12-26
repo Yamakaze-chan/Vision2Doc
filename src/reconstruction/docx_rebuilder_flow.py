@@ -26,6 +26,7 @@ from src.reconstruction.layout_builder import (
 from src.reconstruction.document_structure import get_line_geometry, paragraph_groups, plain_line
 from src.reconstruction.column_bands import ColumnBand, find_column_bands
 from src.reconstruction.adaptive_geometry import estimate_page_geometry, median_pitch_pt, source_gap_pt
+from src.reconstruction.layout_fidelity import apply_layout_fidelity_safe
 from src.reconstruction.omml_math import (
     latex_to_omml,
     latex_to_linear_text,
@@ -112,6 +113,8 @@ class RebuildConfig:
     enable_body_column_bands: bool = True
     # V21: source-page mapping, source row pitch and minimum table row heights.
     enable_adaptive_page_geometry: bool = True
+    # V23: guarded native Word grid and column formatting, after V22 reconstruction.
+    enable_layout_fidelity: bool = True
 
     # =========================================================
     # TABLE
@@ -368,6 +371,17 @@ class AbsoluteDocxRebuilder:
             self.render_order.extend(footer_group[0]+footer_group[1])
             self.structure_report.append({"kind":"footer","columns":[len(footer_group[0]),len(footer_group[1])]})
 
+        if self.cfg.enable_layout_fidelity and self._page_geometry:
+            source_tables = [{"coordinate": list(i.bbox), "table": (i.source or {}).get("table") or {}}
+                             for i in items if i.kind == "table"]
+            doc, report = apply_layout_fidelity_safe(
+                doc, image, layout.to_dict(), self.structure_report,
+                self.geometry_report, source_tables, self.cfg.font_name)
+            self.geometry_report["layout_fidelity_v23"] = report
+            if report.get("error"):
+                print("[V23 FORMAT FALLBACK]", report["error"])
+        else:
+            self.geometry_report["layout_fidelity_v23"] = {"enabled": False, "changes": []}
         doc.save(str(output_path))
         return output_path
 
